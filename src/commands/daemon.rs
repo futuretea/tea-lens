@@ -7,9 +7,11 @@ use serde_json::{Value, json};
 use crate::daemon::ipc::{
     DaemonRequest, daemon_log_path, request_with_autostart, send_ipc_request, socket_endpoint,
 };
-use crate::error::{AppError, sanitize_line_preserve_indent};
+use crate::error::{AppError, sanitize_inline, sanitize_line_preserve_indent};
 use crate::lsp::backends::resolve_state_dir;
-use crate::protocol::{Confidence, DaemonStatusData, Language, ResponseEnvelope};
+use crate::protocol::{
+    Confidence, DaemonEndpointData, DaemonStatusData, Language, ResponseEnvelope,
+};
 
 pub fn parse_language_arg(raw: &str) -> Result<Language, AppError> {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -21,6 +23,49 @@ pub fn parse_language_arg(raw: &str) -> Result<Language, AppError> {
             None,
         )),
     }
+}
+
+/// Resolve `state_dir` and IPC `endpoint` read-only without starting or contacting the daemon.
+pub fn run_daemon_endpoint(cwd: &Path) -> ResponseEnvelope<DaemonEndpointData> {
+    let started = Instant::now();
+    let state_dir = resolve_state_dir();
+    let endpoint = socket_endpoint(&state_dir);
+    let mut env = ResponseEnvelope::new(
+        "daemon.endpoint",
+        cwd.display().to_string(),
+        Confidence::Exact,
+        started.elapsed().as_millis() as u64,
+        DaemonEndpointData {
+            state_dir: state_dir.display().to_string(),
+            endpoint,
+        },
+    );
+    env.backend = Some("daemon".into());
+    env
+}
+
+pub fn format_daemon_endpoint_human(env: &ResponseEnvelope<DaemonEndpointData>) -> String {
+    format!(
+        "endpoint: {}\nstate_dir: {}\n",
+        sanitize_inline(&env.data.endpoint),
+        sanitize_inline(&env.data.state_dir)
+    )
+}
+
+pub fn format_daemon_logs_text(env: &ResponseEnvelope<Value>) -> String {
+    let mut text = String::new();
+    if let Some(arr) = env.data.get("lines").and_then(Value::as_array) {
+        for line in arr {
+            if let Some(s) = line.as_str() {
+                text.push_str(&sanitize_line_preserve_indent(s));
+                text.push('\n');
+            }
+        }
+    }
+    if text.is_empty() {
+        text.push_str("(no daemon logs yet)\n");
+    }
+    text
 }
 
 pub async fn run_daemon_status(cwd: &Path) -> Result<ResponseEnvelope<DaemonStatusData>, AppError> {

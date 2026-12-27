@@ -8,7 +8,10 @@ use serde_json::json;
 
 use crate::commands::rename_apply::{
     ParsedFileEdits, PreparedFileWrite, apply_edits_in_memory, commit_writes_atomically,
-    parse_workspace_edit, validate_new_identifier,
+    parse_workspace_edit,
+};
+use crate::commands::rename_policy::{
+    compute_plan_hash, find_forbidden_paths, validate_new_identifier,
 };
 use crate::completeness::{check_completeness, format_completeness_warning};
 use crate::daemon::pool::{ManagedWorker, WorkerPool};
@@ -18,9 +21,17 @@ use crate::lsp::client::LspClient;
 use crate::protocol::{Confidence, LocationHit, RenameData, RenameFileSummary, ResponseEnvelope};
 use crate::syntax::{ResolvedSymbolTarget, resolve_symbol_target};
 use crate::workspace::{
-    line_text_1based, read_source_bounded, relative_display, resolve_language_root,
-    resolve_workspace_root, uri_from_path,
+    canonicalize_existing_path, line_text_1based, read_source_bounded, relative_display,
+    resolve_language_root, resolve_workspace_root, uri_from_path,
 };
+
+pub struct RenameOptions {
+    pub apply: bool,
+    pub force: bool,
+    pub timeout_ms: u64,
+    pub forbid_globs: Vec<String>,
+    pub expected_plan_hash: Option<String>,
+}
 
 struct RenamePlan {
     covered_hits: Vec<LocationHit>,
@@ -34,9 +45,7 @@ pub async fn execute_rename(
     workspace_raw: &Path,
     target: &str,
     new_name: &str,
-    apply: bool,
-    force: bool,
-    timeout_ms: u64,
+    opts: RenameOptions,
 ) -> Result<ResponseEnvelope<RenameData>, AppError> {
     let started = Instant::now();
     let workspace = resolve_workspace_root(workspace_raw)?;
@@ -50,13 +59,12 @@ pub async fn execute_rename(
     }
 
     let lang_root = resolve_language_root(&workspace, &resolved.abs_path, resolved.language);
-    let timeout = Duration::from_millis(timeout_ms.clamp(500, 60_000));
+    let timeout = Duration::from_millis(opts.timeout_ms.clamp(500, 60_000));
     let worker = require_rename_worker(pool, &lang_root, &resolved).await?;
     let (client, backend_name) = {
         let g = worker.lock().await;
         (Arc::clone(&g.client), g.backend_name.clone())
     };
-
     let (indexing, edits_by_file) = fetch_rename_edits(
         &client,
         &worker,
@@ -67,24 +75,71 @@ pub async fn execute_rename(
         timeout,
     )
     .await?;
-    let plan = build_rename_plan(&workspace, &edits_by_file)?;
-    let (confidence, completeness, warnings) =
-        assess_rename_completeness(&workspace, &resolved, indexing, &plan.covered_hits);
+    let cwd_canon = canonicalize_existing_path(workspace_raw);
+    finalize_rename(
+        pool,
+        &workspace,
+        cwd_canon.as_deref(),
+        &lang_root,
+        resolved,
+        backend_name,
+        new_name,
+        indexing,
+        &edits_by_file,
+        opts,
+        started,
+    )
+    .await
+}
 
-    if apply {
+#[allow(clippy::too_many_arguments)]
+async fn finalize_rename(
+    pool: &Arc<WorkerPool>,
+    workspace: &Path,
+    cwd_root: Option<&Path>,
+    lang_root: &Path,
+    resolved: ResolvedSymbolTarget,
+    backend_name: String,
+    new_name: &str,
+    indexing: bool,
+    edits_by_file: &BTreeMap<PathBuf, ParsedFileEdits>,
+    opts: RenameOptions,
+    started: Instant,
+) -> Result<ResponseEnvelope<RenameData>, AppError> {
+    let plan = build_rename_plan(workspace, edits_by_file)?;
+    let plan_hash = compute_plan_hash(workspace, &resolved.symbol, new_name, &plan.prepared_writes);
+    let blocked_paths = find_forbidden_paths(
+        workspace,
+        cwd_root,
+        &plan.prepared_writes,
+        &opts.forbid_globs,
+    )?;
+    let (confidence, completeness, mut warnings) =
+        assess_rename_completeness(workspace, &resolved, indexing, &plan.covered_hits);
+    if !blocked_paths.is_empty() {
+        warnings.push(format!(
+            "Rename touches {} protected/forbidden path(s): {}",
+            blocked_paths.len(),
+            blocked_paths.join(", ")
+        ));
+    }
+    let mutated_files = if opts.apply {
         apply_rename_plan(
             pool,
-            &workspace,
-            &lang_root,
+            workspace,
+            lang_root,
             resolved.language,
             confidence,
-            force,
+            &opts,
+            &plan_hash,
+            &blocked_paths,
             &warnings,
             &plan.prepared_writes,
         )
-        .await?;
-    }
-
+        .await?
+    } else {
+        Vec::new()
+    };
     let mut env = ResponseEnvelope::new(
         "rename",
         workspace.display().to_string(),
@@ -93,10 +148,13 @@ pub async fn execute_rename(
         RenameData {
             old_name: resolved.symbol,
             new_name: new_name.to_string(),
-            applied: apply,
+            applied: opts.apply,
+            plan_hash,
             total_files: plan.file_summaries.len(),
             total_edits: plan.total_edits,
             files: plan.file_summaries,
+            blocked_paths,
+            mutated_files,
             completeness,
         },
     );
@@ -360,11 +418,34 @@ async fn apply_rename_plan(
     lang_root: &Path,
     language: crate::protocol::Language,
     confidence: Confidence,
-    force: bool,
+    opts: &RenameOptions,
+    plan_hash: &str,
+    blocked_paths: &[String],
     warnings: &[String],
     prepared_writes: &[PreparedFileWrite],
-) -> Result<(), AppError> {
-    if confidence != Confidence::Exact && !force {
+) -> Result<Vec<String>, AppError> {
+    if !blocked_paths.is_empty() {
+        return Err(AppError::refused(
+            format!(
+                "Refusing `rename --apply`: touches protected/forbidden path(s): {}",
+                blocked_paths.join(", ")
+            ),
+            Some("Protected paths cannot be overridden by `--force`.".into()),
+        ));
+    }
+    if let Some(raw_expected) = opts.expected_plan_hash.as_deref() {
+        let expected = raw_expected.trim();
+        if expected.is_empty() || expected != plan_hash {
+            return Err(AppError::refused(
+                format!(
+                    "Refusing `rename --apply`: plan_hash mismatch (expected `{}`, computed `{plan_hash}`).",
+                    sanitize_inline(expected)
+                ),
+                Some("Workspace edits changed since preview (or --plan-hash was empty); re-run `tea-lens rename` to inspect the updated plan.".into()),
+            ));
+        }
+    }
+    if confidence != Confidence::Exact && !opts.force {
         return Err(AppError::refused(
             format!(
                 "Refusing `rename --apply` because confidence is `{}` (not `exact`): {}",
@@ -377,7 +458,12 @@ async fn apply_rename_plan(
     commit_writes_atomically(workspace, prepared_writes)?;
     let edited_paths: Vec<PathBuf> = prepared_writes.iter().map(|w| w.abs_path.clone()).collect();
     let _ = pool.sync_worker(lang_root, language, &edited_paths).await;
-    Ok(())
+    let mut mutated: Vec<String> = prepared_writes
+        .iter()
+        .map(|w| relative_display(workspace, &w.abs_path))
+        .collect();
+    mutated.sort();
+    Ok(mutated)
 }
 
 pub fn format_rename_human(env: &ResponseEnvelope<RenameData>) -> String {
@@ -385,23 +471,28 @@ pub fn format_rename_human(env: &ResponseEnvelope<RenameData>) -> String {
     let mode = if d.applied { "APPLIED" } else { "DRY-RUN" };
     let mut out = String::new();
     out.push_str(&format!(
-        "rename `{}` -> `{}` [{} | {} | {}] ({} edits across {} files)\n",
-        d.old_name,
-        d.new_name,
+        "rename `{}` -> `{}` [{} | {} | {}] ({} edits across {} files, plan={})\n",
+        sanitize_inline(&d.old_name),
+        sanitize_inline(&d.new_name),
         mode,
-        env.backend.as_deref().unwrap_or("unknown"),
+        sanitize_inline(env.backend.as_deref().unwrap_or("unknown")),
         env.confidence.as_str(),
         d.total_edits,
-        d.total_files
+        d.total_files,
+        &d.plan_hash[..d.plan_hash.len().min(12)]
     ));
     for f in &d.files {
-        out.push_str(&format!("  {} ({} edit(s)):\n", f.file, f.edits));
+        out.push_str(&format!(
+            "  {} ({} edit(s)):\n",
+            sanitize_inline(&f.file),
+            f.edits
+        ));
         for sample in &f.samples {
-            out.push_str(&format!("    {sample}\n"));
+            out.push_str(&format!("    {}\n", sanitize_inline(sample)));
         }
     }
     for w in &env.warnings {
-        out.push_str(&format!("  warning: {w}\n"));
+        out.push_str(&format!("  warning: {}\n", sanitize_inline(w)));
     }
     if !d.applied {
         out.push_str("  hint: pass `--apply` to write changes to disk.\n");

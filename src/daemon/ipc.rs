@@ -17,6 +17,14 @@ use crate::workspace::sha256_hex;
 
 pub const MAX_IPC_LINE_BYTES: usize = 32 * 1024 * 1024;
 
+const fn default_outline_max_items() -> usize {
+    60
+}
+
+const fn default_outline_max_files() -> usize {
+    40
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "method", rename_all = "snake_case")]
 pub enum DaemonRequest {
@@ -30,6 +38,24 @@ pub enum DaemonRequest {
     Reload {
         workspace: Option<String>,
         language: Option<Language>,
+    },
+    Outline {
+        workspace: String,
+        path: String,
+        #[serde(default)]
+        exported: bool,
+        #[serde(default = "default_outline_max_items")]
+        max_items: usize,
+        #[serde(default = "default_outline_max_files")]
+        max_files: usize,
+    },
+    ResetBaseline {
+        #[serde(default)]
+        session_id: Option<String>,
+        #[serde(default)]
+        workspace: Option<String>,
+        #[serde(default)]
+        files: Vec<String>,
     },
     Inspect {
         workspace: String,
@@ -51,6 +77,10 @@ pub enum DaemonRequest {
         dependents: bool,
         wait_ms: u64,
         max_items: usize,
+        #[serde(default)]
+        session_id: Option<String>,
+        #[serde(default)]
+        quiet_when_clean: bool,
     },
     Rename {
         workspace: String,
@@ -59,6 +89,10 @@ pub enum DaemonRequest {
         apply: bool,
         force: bool,
         timeout_ms: u64,
+        #[serde(default)]
+        forbid_globs: Vec<String>,
+        #[serde(default)]
+        expected_plan_hash: Option<String>,
     },
 }
 
@@ -169,6 +203,80 @@ pub fn verify_socket_endpoint_security(endpoint: &str) -> Result<(), AppError> {
     Ok(())
 }
 
+/// Tighten a newly bound Unix domain socket to owner-only `0600` after verifying non-symlink socket type.
+pub fn secure_bound_socket(endpoint: &str) -> Result<(), AppError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+        let p = Path::new(endpoint);
+        let meta = fs::symlink_metadata(p).map_err(|e| {
+            AppError::daemon(
+                "ipc_bind",
+                format!("Cannot stat bound socket `{endpoint}`: {e}"),
+                false,
+                None,
+            )
+        })?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
+            return Err(AppError::refused(
+                format!("Bound IPC endpoint `{endpoint}` is not a safe Unix socket."),
+                None,
+            ));
+        }
+        fs::set_permissions(p, fs::Permissions::from_mode(0o600)).map_err(|e| {
+            let _ = fs::remove_file(p);
+            AppError::daemon(
+                "ipc_bind",
+                format!("Failed setting 0600 permissions on `{endpoint}`: {e}"),
+                false,
+                None,
+            )
+        })?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = endpoint;
+    }
+    Ok(())
+}
+
+/// Remove a stale owner-verified Unix socket file (refusing symlinks, foreign owners, and non-sockets).
+pub fn cleanup_stale_socket(endpoint: &str) -> Result<(), AppError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let p = Path::new(endpoint);
+        if let Ok(meta) = fs::symlink_metadata(p) {
+            if meta.file_type().is_symlink() {
+                return Err(AppError::refused(
+                    format!("Refusing symlinked socket path `{endpoint}`."),
+                    None,
+                ));
+            }
+            let euid = crate::sys_unix::current_euid();
+            if meta.uid() != euid {
+                return Err(AppError::refused(
+                    format!("Refusing socket `{endpoint}` owned by uid {}.", meta.uid()),
+                    None,
+                ));
+            }
+            if meta.file_type().is_socket() {
+                let _ = fs::remove_file(p);
+            } else {
+                return Err(AppError::refused(
+                    format!("Refusing to unlink non-socket file at `{endpoint}`."),
+                    None,
+                ));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = endpoint;
+    }
+    Ok(())
+}
+
 pub fn daemon_log_path(state_dir: &Path) -> PathBuf {
     state_dir.join("daemon.log")
 }
@@ -179,6 +287,23 @@ pub fn daemon_pid_path(state_dir: &Path) -> PathBuf {
 
 pub fn daemon_lock_path(state_dir: &Path) -> PathBuf {
     state_dir.join("daemon.lock")
+}
+
+pub fn write_pid_file(path: &Path) -> Result<(), AppError> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(AppError::refused(
+            format!("Refusing symlinked PID file `{}`.", path.display()),
+            None,
+        ));
+    }
+    fs::write(path, format!("{}\n", std::process::id())).map_err(|e| {
+        AppError::backend(
+            format!("Failed writing PID file `{}`: {e}", path.display()),
+            None,
+        )
+    })
 }
 
 pub fn to_socket_name(endpoint: &str) -> io::Result<interprocess::local_socket::Name<'static>> {

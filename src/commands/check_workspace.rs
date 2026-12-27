@@ -78,8 +78,13 @@ pub async fn execute_workspace_check(
         started.elapsed().as_millis() as u64,
         CheckData {
             mode: "workspace".into(),
+            session_id: None,
             checked_files: Vec::new(),
             deferred: false,
+            clean: !sections.is_empty()
+                && !skipped_any
+                && error_count == 0
+                && sections.iter().all(|s| s.ok),
             error_count,
             warning_count,
             introduced: Vec::new(),
@@ -105,8 +110,10 @@ fn empty_workspace_check_response(
         started.elapsed().as_millis() as u64,
         CheckData {
             mode: "workspace".into(),
+            session_id: None,
             checked_files: Vec::new(),
             deferred: false,
+            clean: false,
             error_count: 0,
             warning_count: 0,
             introduced: Vec::new(),

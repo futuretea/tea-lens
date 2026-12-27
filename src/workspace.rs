@@ -136,6 +136,23 @@ pub fn resolve_in_workspace(
     Ok(canon_target)
 }
 
+/// Lexically confine a (potentially deleted) file path inside `canonical_root` without `..` traversal.
+pub fn lexical_in_workspace(canonical_root: &Path, raw: &Path) -> Option<PathBuf> {
+    let mut out = if raw.is_absolute() {
+        PathBuf::new()
+    } else {
+        canonical_root.to_path_buf()
+    };
+    for comp in raw.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => return None,
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out.starts_with(canonical_root).then_some(out)
+}
+
 fn verify_no_workspace_symlinks(
     workspace_root: &Path,
     canon_root: &Path,

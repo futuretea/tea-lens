@@ -790,6 +790,191 @@ fn test_live_rust_analyzer_smoke() {
     );
 }
 
+fn test_v02_sessions_quiet_endpoint_forbid_and_plan_hash() {
+    let fixture = init_rust_fixture();
+    let env = TestEnv::new(Some(("TEA_LENS_RUST_LSP", mock_lsp_cmd(""))));
+
+    // 1. `daemon endpoint` works read-only without starting the daemon.
+    let (ep_code, ep) = env.run_json(fixture.path(), &["daemon", "endpoint"]);
+    assert_eq!(ep_code, 0);
+    assert_eq!(ep["command"], "daemon.endpoint");
+    assert!(
+        ep["data"]["endpoint"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "endpoint must be non-empty: {ep}"
+    );
+    let (_, st0) = env.run_json(fixture.path(), &["daemon", "status"]);
+    assert_eq!(
+        st0["data"]["running"], false,
+        "endpoint must not spawn daemon"
+    );
+
+    // 2. `--format agent` works cleanly for `outline`.
+    let out_agent = env.run(
+        fixture.path(),
+        &["outline", "src/lib.rs", "--format", "agent"],
+    );
+    assert_eq!(out_agent.status.code(), Some(0));
+    let out_text = String::from_utf8_lossy(&out_agent.stdout);
+    assert!(out_text.starts_with("tea-lens outline [exact · tree-sitter"));
+
+    // 3. Session-isolated `--delta` baselines + `--quiet-when-clean` + `--reset-baseline`.
+    let lib_path = fixture.path().join("src/lib.rs");
+    fs::write(
+        &lib_path,
+        "pub fn compute_score(x: u32) -> u32 {\n    let broken = 1; // DIAG:E0308:type mismatch\n    x + 1\n}\n",
+    )
+    .unwrap();
+
+    let (c1, d1) = env.run_json(
+        fixture.path(),
+        &["check", "src/lib.rs", "--delta", "--session", "sess-a"],
+    );
+    assert_eq!(c1, 0);
+    assert_eq!(d1["data"]["session_id"], "sess-a");
+    assert_eq!(d1["data"]["introduced"].as_array().unwrap().len(), 1);
+    assert_eq!(d1["data"]["clean"], false);
+
+    // Repeat on sess-a with --quiet-when-clean: introduced=0, clean=true, agent output is empty!
+    let quiet_out = env.run(
+        fixture.path(),
+        &[
+            "check",
+            "src/lib.rs",
+            "--delta",
+            "--session",
+            "sess-a",
+            "--quiet-when-clean",
+            "--format",
+            "agent",
+        ],
+    );
+    assert_eq!(quiet_out.status.code(), Some(0));
+    assert!(
+        quiet_out.stdout.is_empty(),
+        "quiet-when-clean must emit empty stdout when no new diagnostics introduced, got: {}",
+        String::from_utf8_lossy(&quiet_out.stdout)
+    );
+
+    // Independent session `sess-b` still sees the error as introduced once.
+    let (c2, d2) = env.run_json(
+        fixture.path(),
+        &["check", "src/lib.rs", "--delta", "--session", "sess-b"],
+    );
+    assert_eq!(c2, 0);
+    assert_eq!(d2["data"]["introduced"].as_array().unwrap().len(), 1);
+
+    // Resetting `sess-a` clears only `sess-a`, leaving `sess-b` intact.
+    let (rc, rr) = env.run_json(
+        fixture.path(),
+        &["check", "--reset-baseline", "--session", "sess-a"],
+    );
+    assert_eq!(rc, 0);
+    assert_eq!(rr["data"]["session_id"], "sess-a");
+    assert!(rr["data"]["cleared_entries"].as_u64().unwrap() >= 1);
+
+    let (_, d_b_again) = env.run_json(
+        fixture.path(),
+        &["check", "src/lib.rs", "--delta", "--session", "sess-b"],
+    );
+    assert_eq!(d_b_again["data"]["introduced"].as_array().unwrap().len(), 0);
+    let (_, d_a_again) = env.run_json(
+        fixture.path(),
+        &["check", "src/lib.rs", "--delta", "--session", "sess-a"],
+    );
+    assert_eq!(d_a_again["data"]["introduced"].as_array().unwrap().len(), 1);
+
+    // 4. Rename `forbid_globs`, `plan_hash` mismatch refusal, and `mutated_files`.
+    // Restore clean lib.rs first.
+    fs::write(
+        &lib_path,
+        "pub mod impl_worker;\npub mod caller;\n\npub fn compute_score(x: u32) -> u32 {\n    x + 1\n}\n",
+    )
+    .unwrap();
+    let (pc, preview) = env.run_json(
+        fixture.path(),
+        &[
+            "rename",
+            "src/lib.rs::compute_score",
+            "calc_score",
+            "--forbid-glob",
+            "src/caller.rs",
+        ],
+    );
+    assert_eq!(pc, 0);
+    let plan_hash = preview["data"]["plan_hash"].as_str().unwrap().to_string();
+    assert_eq!(plan_hash.len(), 64);
+    assert_eq!(
+        preview["data"]["blocked_paths"],
+        serde_json::json!(["src/caller.rs"])
+    );
+
+    // `--apply` with forbidden glob MUST refuse even when `--force` is passed!
+    let (fc, ferr) = env.run_json(
+        fixture.path(),
+        &[
+            "rename",
+            "src/lib.rs::compute_score",
+            "calc_score",
+            "--apply",
+            "--force",
+            "--forbid-glob",
+            "src/caller.rs",
+        ],
+    );
+    assert_eq!(fc, 4);
+    assert_eq!(ferr["error"]["category"], "refused");
+
+    // `--apply` with explicit empty `--plan-hash ""` MUST refuse fail-closed.
+    let (ec, eerr) = env.run_json(
+        fixture.path(),
+        &[
+            "rename",
+            "src/lib.rs::compute_score",
+            "calc_score",
+            "--apply",
+            "--plan-hash",
+            "",
+        ],
+    );
+    assert_eq!(ec, 4);
+    assert_eq!(eerr["error"]["category"], "refused");
+
+    // `--apply` with mismatched `--plan-hash` MUST refuse.
+    let (mc, merr) = env.run_json(
+        fixture.path(),
+        &[
+            "rename",
+            "src/lib.rs::compute_score",
+            "calc_score",
+            "--apply",
+            "--plan-hash",
+            "0000000000000000000000000000000000000000000000000000000000000000",
+        ],
+    );
+    assert_eq!(mc, 4);
+    assert_eq!(merr["error"]["category"], "refused");
+
+    // `--apply` with matching `--plan-hash` succeeds and reports `mutated_files`.
+    let (ac, applied) = env.run_json(
+        fixture.path(),
+        &[
+            "rename",
+            "src/lib.rs::compute_score",
+            "calc_score",
+            "--apply",
+            "--plan-hash",
+            &plan_hash,
+        ],
+    );
+    assert_eq!(ac, 0, "matching plan_hash apply failed: {applied}");
+    assert_eq!(applied["data"]["applied"], true);
+    let mutated = applied["data"]["mutated_files"].as_array().unwrap();
+    assert!(mutated.iter().any(|v| v == "src/lib.rs"));
+    assert!(mutated.iter().any(|v| v == "src/caller.rs"));
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--mock-lsp") {
@@ -824,6 +1009,10 @@ fn main() {
             test_dependents_disambiguation_and_textual_fallback,
         ),
         ("workspace_compiler_check", test_workspace_compiler_check),
+        (
+            "v02_sessions_quiet_endpoint_forbid_and_plan_hash",
+            test_v02_sessions_quiet_endpoint_forbid_and_plan_hash,
+        ),
         ("live_rust_analyzer_smoke", test_live_rust_analyzer_smoke),
     ];
 

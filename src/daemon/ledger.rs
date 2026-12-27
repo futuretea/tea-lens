@@ -162,29 +162,107 @@ pub fn diff_diagnostics(
     (introduced, resolved)
 }
 
+pub const DEFAULT_SESSION_ID: &str = "default";
+const MAX_LEDGER_SESSIONS: usize = 64;
+const MAX_SESSION_ID_LEN: usize = 128;
+
+/// Normalize an optional caller session identifier into a bounded, non-empty ledger key.
+pub fn normalize_session_id(raw: Option<&str>) -> String {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return DEFAULT_SESSION_ID.to_string();
+    };
+    let clean = sanitize_inline(s);
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        return DEFAULT_SESSION_ID.to_string();
+    }
+    trimmed.chars().take(MAX_SESSION_ID_LEN).collect()
+}
+
 #[derive(Debug, Default)]
 pub struct DiagnosticsLedger {
-    /// `(canonical_workspace, canonical_file) -> last reported diagnostics`
-    snapshots: HashMap<(PathBuf, PathBuf), Vec<DiagnosticItem>>,
+    /// `(session_id, canonical_workspace, canonical_file) -> last reported diagnostics`
+    snapshots: HashMap<(String, PathBuf, PathBuf), Vec<DiagnosticItem>>,
+    /// `session_id -> monotonically increasing touch sequence` for bounded LRU eviction.
+    session_order: HashMap<String, u64>,
+    seq: u64,
 }
 
 impl DiagnosticsLedger {
+    fn touch_session(&mut self, session_id: &str) {
+        self.seq = self.seq.saturating_add(1);
+        self.session_order.insert(session_id.to_string(), self.seq);
+        if self.session_order.len() > MAX_LEDGER_SESSIONS {
+            self.evict_oldest_sessions();
+        }
+    }
+
+    fn evict_oldest_sessions(&mut self) {
+        while self.session_order.len() > MAX_LEDGER_SESSIONS {
+            let victim = self
+                .session_order
+                .iter()
+                .filter(|(id, _)| id.as_str() != DEFAULT_SESSION_ID)
+                .min_by_key(|(_, ts)| *ts)
+                .map(|(id, _)| id.clone());
+            let Some(victim_id) = victim else {
+                break;
+            };
+            self.session_order.remove(&victim_id);
+            self.snapshots.retain(|(sid, _, _), _| sid != &victim_id);
+        }
+    }
+
     pub fn update_and_diff(
         &mut self,
+        session_id: &str,
         workspace: &Path,
         file: &Path,
         current: Vec<DiagnosticItem>,
     ) -> (Vec<DiagnosticItem>, Vec<DiagnosticItem>) {
-        let key = (workspace.to_path_buf(), file.to_path_buf());
+        let sid = normalize_session_id(Some(session_id));
+        self.touch_session(&sid);
+        let key = (sid, workspace.to_path_buf(), file.to_path_buf());
         let prev = self.snapshots.get(&key).map(Vec::as_slice).unwrap_or(&[]);
         let (introduced, resolved) = diff_diagnostics(prev, &current);
         self.snapshots.insert(key, current);
         (introduced, resolved)
     }
 
+    pub fn clear_session(
+        &mut self,
+        session_id: &str,
+        workspace: Option<&Path>,
+        files: Option<&[PathBuf]>,
+    ) -> usize {
+        let sid = normalize_session_id(Some(session_id));
+        let before = self.snapshots.len();
+        self.snapshots.retain(|(s, ws, file), _| {
+            if s != &sid {
+                return true;
+            }
+            if let Some(target_ws) = workspace
+                && !ws.starts_with(target_ws)
+            {
+                return true;
+            }
+            if let Some(target_files) = files
+                && !target_files.is_empty()
+                && !target_files.iter().any(|f| f == file)
+            {
+                return true;
+            }
+            false
+        });
+        if !self.snapshots.keys().any(|(s, _, _)| s == &sid) {
+            self.session_order.remove(&sid);
+        }
+        before.saturating_sub(self.snapshots.len())
+    }
+
     pub fn clear_workspace(&mut self, workspace: &Path, language: Option<Language>) {
         let target_group = language.map(Language::worker_group);
-        self.snapshots.retain(|(ws, file), _| {
+        self.snapshots.retain(|(_, ws, file), _| {
             if !ws.starts_with(workspace) {
                 return true;
             }
@@ -195,6 +273,8 @@ impl DiagnosticsLedger {
                 false
             }
         });
+        self.session_order
+            .retain(|sid, _| self.snapshots.keys().any(|(s, _, _)| s == sid));
     }
 }
 
@@ -238,5 +318,44 @@ mod tests {
             resolved.is_empty(),
             "line shift must not produce false resolved error"
         );
+    }
+
+    #[test]
+    fn ledger_isolates_sessions_resets_and_enforces_lru_cap() {
+        let ws = Path::new("/repo");
+        let file = Path::new("/repo/src/lib.rs");
+        let src = "pub fn f() { let x: u32 = \"bad\"; }\n";
+        let raw = vec![json!({
+            "range": { "start": { "line": 0, "character": 26 }, "end": { "line": 0, "character": 31 } },
+            "severity": 1,
+            "code": "E0308",
+            "message": "mismatched types"
+        })];
+        let diag = parse_lsp_diagnostics(ws, file, Language::Rust, src, &raw);
+
+        let mut ledger = DiagnosticsLedger::default();
+        let (intro_a1, _) = ledger.update_and_diff("sess-a", ws, file, diag.clone());
+        assert_eq!(intro_a1.len(), 1);
+        let (intro_a2, _) = ledger.update_and_diff("sess-a", ws, file, diag.clone());
+        assert!(intro_a2.is_empty());
+
+        // Session B has an independent baseline and still sees the diagnostic as new once.
+        let (intro_b1, _) = ledger.update_and_diff("sess-b", ws, file, diag.clone());
+        assert_eq!(intro_b1.len(), 1);
+
+        // Resetting Session A does not affect Session B.
+        let cleared = ledger.clear_session("sess-a", Some(ws), None);
+        assert_eq!(cleared, 1);
+        let (intro_b2, _) = ledger.update_and_diff("sess-b", ws, file, diag.clone());
+        assert!(intro_b2.is_empty());
+        let (intro_a3, _) = ledger.update_and_diff("sess-a", ws, file, diag.clone());
+        assert_eq!(intro_a3.len(), 1);
+
+        // Exceeding MAX_LEDGER_SESSIONS evicts oldest non-default sessions.
+        for i in 0..(MAX_LEDGER_SESSIONS + 5) {
+            let sid = format!("ephemeral-{i}");
+            ledger.update_and_diff(&sid, ws, file, diag.clone());
+        }
+        assert!(ledger.session_order.len() <= MAX_LEDGER_SESSIONS);
     }
 }

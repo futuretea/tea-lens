@@ -8,7 +8,7 @@ use tokio::sync::Mutex;
 
 use crate::commands::check_workspace::discover_local_dependents;
 pub use crate::commands::check_workspace::{execute_workspace_check, format_check_human};
-use crate::daemon::ledger::{DiagnosticsLedger, parse_lsp_diagnostics};
+use crate::daemon::ledger::{DiagnosticsLedger, normalize_session_id, parse_lsp_diagnostics};
 use crate::daemon::pool::WorkerPool;
 use crate::daemon::sync::{collect_file_diagnostics, list_dirty_git_files};
 use crate::error::AppError;
@@ -40,32 +40,43 @@ struct CheckAccumulator {
     warnings: Vec<String>,
 }
 
-#[allow(clippy::too_many_arguments)]
+pub struct CheckOptions {
+    pub files: Vec<String>,
+    pub delta: bool,
+    pub workspace_mode: bool,
+    pub dependents: bool,
+    pub wait_ms: u64,
+    pub max_items: usize,
+    pub session_id: Option<String>,
+    pub quiet_when_clean: bool,
+}
+
 pub async fn execute_check(
     pool: &Arc<WorkerPool>,
     ledger: &Arc<Mutex<DiagnosticsLedger>>,
     workspace_raw: &Path,
-    files: &[String],
-    delta: bool,
-    workspace_mode: bool,
-    dependents: bool,
-    wait_ms: u64,
-    max_items: usize,
+    opts: CheckOptions,
 ) -> Result<ResponseEnvelope<CheckData>, AppError> {
     let workspace = resolve_workspace_root(workspace_raw)?;
-    if workspace_mode {
-        return execute_workspace_check(&workspace, wait_ms).await;
+    if opts.workspace_mode {
+        return execute_workspace_check(&workspace, opts.wait_ms).await;
     }
 
     let started = Instant::now();
-    let max_items = max_items.clamp(1, 200);
-    let wait_budget = Duration::from_millis(wait_ms.clamp(100, 30_000));
+    let session_id = normalize_session_id(opts.session_id.as_deref());
+    let max_items = opts.max_items.clamp(1, 200);
+    let wait_budget = Duration::from_millis(opts.wait_ms.clamp(100, 30_000));
 
-    let mut target_files = resolve_target_files(&workspace, files).await?;
+    let mut target_files = resolve_target_files(&workspace, &opts.files).await?;
     if target_files.is_empty() {
-        return Ok(empty_check_response(&workspace, delta, started));
+        return Ok(empty_check_response(
+            &workspace,
+            opts.delta,
+            &session_id,
+            started,
+        ));
     }
-    if dependents {
+    if opts.dependents {
         for f in discover_local_dependents(&workspace, &target_files, MAX_DEPENDENT_FILES) {
             if !target_files.contains(&f) {
                 target_files.push(f);
@@ -83,7 +94,8 @@ pub async fn execute_check(
             &lang_root,
             group_lang,
             file_entries,
-            delta,
+            opts.delta,
+            &session_id,
             wait_budget,
             &mut acc,
         )
@@ -91,13 +103,20 @@ pub async fn execute_check(
     }
 
     Ok(finalize_check_response(
-        &workspace, delta, max_items, started, acc,
+        &workspace,
+        opts.delta,
+        opts.quiet_when_clean,
+        &session_id,
+        max_items,
+        started,
+        acc,
     ))
 }
 
 fn empty_check_response(
     workspace: &Path,
     delta: bool,
+    session_id: &str,
     started: Instant,
 ) -> ResponseEnvelope<CheckData> {
     let mut env = ResponseEnvelope::new(
@@ -107,8 +126,10 @@ fn empty_check_response(
         started.elapsed().as_millis() as u64,
         CheckData {
             mode: if delta { "delta".into() } else { "file".into() },
+            session_id: Some(session_id.to_string()),
             checked_files: Vec::new(),
             deferred: false,
+            clean: true,
             error_count: 0,
             warning_count: 0,
             introduced: Vec::new(),
@@ -151,6 +172,7 @@ async fn check_language_group(
     group_lang: Language,
     file_entries: Vec<(PathBuf, Language)>,
     delta: bool,
+    session_id: &str,
     wait_budget: Duration,
     acc: &mut CheckAccumulator,
 ) -> Result<(), AppError> {
@@ -207,6 +229,7 @@ async fn check_language_group(
             file_synced_seq,
             changed_paths.contains(&abs_path),
             delta,
+            session_id,
             per_file_wait,
             acc,
         )
@@ -226,6 +249,7 @@ async fn check_single_file(
     file_synced_seq: u64,
     file_changed: bool,
     delta: bool,
+    session_id: &str,
     per_file_wait: Duration,
     acc: &mut CheckAccumulator,
 ) -> Result<(), AppError> {
@@ -261,7 +285,7 @@ async fn check_single_file(
 
     let (intro, res) = {
         let mut led = ledger.lock().await;
-        led.update_and_diff(workspace, abs_path, parsed.clone())
+        led.update_and_diff(session_id, workspace, abs_path, parsed.clone())
     };
     if delta {
         acc.remaining.extend(subtract_introduced(&parsed, &intro));
@@ -298,9 +322,23 @@ fn spawn_deferred_pull_refresh(client: &Arc<LspClient>, abs_path: &Path) {
     });
 }
 
+fn resolve_check_confidence(acc: &CheckAccumulator) -> Confidence {
+    if acc.any_missing_backend && acc.backends_used.is_empty() {
+        Confidence::Textual
+    } else if acc.any_deferred || acc.any_warming {
+        Confidence::Warming
+    } else if acc.any_missing_backend {
+        Confidence::Partial
+    } else {
+        Confidence::Exact
+    }
+}
+
 fn finalize_check_response(
     workspace: &Path,
     delta: bool,
+    quiet_when_clean: bool,
+    session_id: &str,
     max_items: usize,
     started: Instant,
     mut acc: CheckAccumulator,
@@ -309,7 +347,19 @@ fn finalize_check_response(
     sort_diagnostics(&mut acc.resolved);
     sort_diagnostics(&mut acc.remaining);
     let remaining_total = acc.remaining.len();
-    acc.remaining.truncate(max_items);
+    let clean = !acc.any_deferred
+        && !acc.any_warming
+        && !acc.any_missing_backend
+        && if delta {
+            acc.introduced.is_empty()
+        } else {
+            acc.error_count == 0
+        };
+    if delta && quiet_when_clean && clean {
+        acc.remaining.clear();
+    } else {
+        acc.remaining.truncate(max_items);
+    }
     acc.introduced.truncate(max_items);
     acc.resolved.truncate(max_items);
 
@@ -320,16 +370,7 @@ fn finalize_check_response(
         );
     }
 
-    let confidence = if acc.any_missing_backend && acc.backends_used.is_empty() {
-        Confidence::Textual
-    } else if acc.any_deferred || acc.any_warming {
-        Confidence::Warming
-    } else if acc.any_missing_backend {
-        Confidence::Partial
-    } else {
-        Confidence::Exact
-    };
-
+    let confidence = resolve_check_confidence(&acc);
     let mut env = ResponseEnvelope::new(
         "check",
         workspace.display().to_string(),
@@ -337,8 +378,10 @@ fn finalize_check_response(
         started.elapsed().as_millis() as u64,
         CheckData {
             mode: if delta { "delta".into() } else { "file".into() },
+            session_id: Some(session_id.to_string()),
             checked_files: acc.checked_files,
             deferred: acc.any_deferred,
+            clean,
             error_count: acc.error_count,
             warning_count: acc.warning_count,
             introduced: acc.introduced,

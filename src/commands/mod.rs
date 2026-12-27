@@ -1,3 +1,4 @@
+pub mod agent_format;
 pub mod check;
 pub mod check_workspace;
 pub mod daemon;
@@ -7,3 +8,4 @@ pub mod inspect;
 pub mod outline;
 pub mod rename;
 pub mod rename_apply;
+pub mod rename_policy;

@@ -1,5 +1,7 @@
 use clap::{Parser, Subcommand};
 
+use crate::protocol::OutputFormat;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "tea-lens",
@@ -7,9 +9,13 @@ use clap::{Parser, Subcommand};
     about = "Agent-native code intelligence CLI & semantic daemon (symbol-first queries, delta diagnostics, explicit completeness)"
 )]
 pub struct Cli {
-    /// Emit pure JSON to stdout (warnings and errors go to stderr).
+    /// Emit pure JSON to stdout (alias for `--format json`; warnings and errors go to stderr).
     #[arg(long, global = true)]
     pub json: bool,
+
+    /// Output format (`human`, `agent`, or `json`).
+    #[arg(long, value_enum, default_value_t = OutputFormat::Human, global = true)]
+    pub format: OutputFormat,
 
     /// Workspace directory override (defaults to current working directory).
     #[arg(short = 'C', long = "root", global = true)]
@@ -17,6 +23,16 @@ pub struct Cli {
 
     #[command(subcommand)]
     pub command: Command,
+}
+
+impl Cli {
+    pub fn effective_format(&self) -> OutputFormat {
+        if self.json {
+            OutputFormat::Json
+        } else {
+            self.format
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -83,6 +99,15 @@ pub enum Command {
         /// Exit with code 2 when any error diagnostic or failing compiler check is present.
         #[arg(long)]
         fail_on_error: bool,
+        /// Optional logical session identifier isolating `--delta` diagnostic baselines.
+        #[arg(long)]
+        session: Option<String>,
+        /// Emit empty output (and omit remaining diagnostics) in `--delta` mode when no new diagnostics were introduced.
+        #[arg(long)]
+        quiet_when_clean: bool,
+        /// Clear cached `--delta` diagnostic baselines for `--session` (scoped to workspace/files if given) and exit.
+        #[arg(long)]
+        reset_baseline: bool,
     },
 
     /// Semantic symbol rename (dry-run preview by default; requires --apply to write disk).
@@ -97,6 +122,12 @@ pub enum Command {
         /// Allow `--apply` even when completeness confidence is `partial` or `warming`.
         #[arg(long)]
         force: bool,
+        /// Refuse `--apply` atomically if any affected file matches a forbidden workspace-relative glob (repeatable).
+        #[arg(long = "forbid-glob")]
+        forbid_globs: Vec<String>,
+        /// Require computed rename `plan_hash` to match this preview hash before `--apply` writes disk.
+        #[arg(long = "plan-hash")]
+        expected_plan_hash: Option<String>,
         /// L3 rename timeout in milliseconds.
         #[arg(long, default_value_t = 15_000)]
         timeout_ms: u64,
@@ -116,6 +147,8 @@ pub enum Command {
 pub enum DaemonAction {
     /// Show daemon status and active workspace LSP workers.
     Status,
+    /// Print resolved state directory and local IPC socket endpoint without starting the daemon.
+    Endpoint,
     /// Pre-warm LSP worker(s) for the current workspace.
     Warm {
         /// Restrict warmup to one language (`go`, `ts`, `rust`).

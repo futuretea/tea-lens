@@ -71,6 +71,16 @@ impl Language {
     }
 }
 
+/// CLI output rendering format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum OutputFormat {
+    #[default]
+    Human,
+    Agent,
+    Json,
+}
+
 /// First-class semantic completeness contract.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -275,8 +285,12 @@ pub struct DiagnosticItem {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CheckData {
     pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
     pub checked_files: Vec<String>,
     pub deferred: bool,
+    #[serde(default)]
+    pub clean: bool,
     pub error_count: usize,
     pub warning_count: usize,
     pub introduced: Vec<DiagnosticItem>,
@@ -308,11 +322,28 @@ pub struct RenameData {
     pub old_name: String,
     pub new_name: String,
     pub applied: bool,
+    pub plan_hash: String,
     pub total_files: usize,
     pub total_edits: usize,
     pub files: Vec<RenameFileSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mutated_files: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub completeness: Option<CompletenessReport>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DaemonEndpointData {
+    pub state_dir: String,
+    pub endpoint: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResetBaselineData {
+    pub session_id: String,
+    pub cleared_entries: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

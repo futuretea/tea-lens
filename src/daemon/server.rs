@@ -10,20 +10,22 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{Mutex, watch};
 
-use crate::commands::check::execute_check;
+use crate::commands::check::{CheckOptions, execute_check};
 use crate::commands::impact::execute_impact;
 use crate::commands::inspect::execute_inspect;
-use crate::commands::rename::execute_rename;
+use crate::commands::outline::{OutlineOptions, run_outline};
+use crate::commands::rename::{RenameOptions, execute_rename};
 use crate::daemon::ipc::{
-    DaemonRequest, DaemonResponse, MAX_IPC_LINE_BYTES, daemon_lock_path, daemon_log_path,
-    daemon_pid_path, ensure_endpoint_parent_dir, socket_endpoint, to_socket_name,
+    DaemonRequest, DaemonResponse, MAX_IPC_LINE_BYTES, cleanup_stale_socket, daemon_lock_path,
+    daemon_log_path, daemon_pid_path, ensure_endpoint_parent_dir, secure_bound_socket,
+    socket_endpoint, to_socket_name, write_pid_file,
 };
-use crate::daemon::ledger::DiagnosticsLedger;
+use crate::daemon::ledger::{DiagnosticsLedger, normalize_session_id};
 use crate::daemon::pool::WorkerPool;
 use crate::error::AppError;
 use crate::lsp::backends::{detect_workspace_languages, ensure_secure_state_dir};
-use crate::protocol::DaemonStatusData;
-use crate::workspace::resolve_workspace_root;
+use crate::protocol::{Confidence, DaemonStatusData, ResetBaselineData, ResponseEnvelope};
+use crate::workspace::{lexical_in_workspace, resolve_in_workspace, resolve_workspace_root};
 
 const DAEMON_IDLE_SHUTDOWN_SECS: u64 = 1800; // 30 minutes idle with 0 active workers
 const REAP_INTERVAL_SECS: u64 = 60;
@@ -278,6 +280,36 @@ async fn dispatch_request(state: &Arc<DaemonState>, req: DaemonRequest) -> Resul
             workspace,
             language,
         } => dispatch_reload(state, workspace.as_deref(), language).await,
+        DaemonRequest::Outline {
+            workspace,
+            path,
+            exported,
+            max_items,
+            max_files,
+        } => {
+            let env = tokio::task::spawn_blocking(move || {
+                run_outline(
+                    Path::new(&workspace),
+                    OutlineOptions {
+                        path,
+                        exported_only: exported,
+                        max_items_per_file: max_items,
+                        max_files,
+                    },
+                )
+            })
+            .await
+            .map_err(|e| AppError::backend(format!("Outline worker failed: {e}"), None))??;
+            serialize_envelope(env)
+        }
+        DaemonRequest::ResetBaseline {
+            session_id,
+            workspace,
+            files,
+        } => {
+            dispatch_reset_baseline(state, session_id.as_deref(), workspace.as_deref(), &files)
+                .await
+        }
         other => dispatch_semantic_request(state, other).await,
     }
 }
@@ -317,6 +349,15 @@ async fn dispatch_semantic_request(
             )
             .await?,
         ),
+        other => dispatch_check_or_rename(state, other).await,
+    }
+}
+
+async fn dispatch_check_or_rename(
+    state: &Arc<DaemonState>,
+    req: DaemonRequest,
+) -> Result<Value, AppError> {
+    match req {
         DaemonRequest::Check {
             workspace,
             files,
@@ -325,17 +366,23 @@ async fn dispatch_semantic_request(
             dependents,
             wait_ms,
             max_items,
+            session_id,
+            quiet_when_clean,
         } => serialize_envelope(
             execute_check(
                 &state.pool,
                 &state.ledger,
                 Path::new(&workspace),
-                &files,
-                delta,
-                workspace_mode,
-                dependents,
-                wait_ms,
-                max_items,
+                CheckOptions {
+                    files,
+                    delta,
+                    workspace_mode,
+                    dependents,
+                    wait_ms,
+                    max_items,
+                    session_id,
+                    quiet_when_clean,
+                },
             )
             .await?,
         ),
@@ -346,15 +393,21 @@ async fn dispatch_semantic_request(
             apply,
             force,
             timeout_ms,
+            forbid_globs,
+            expected_plan_hash,
         } => serialize_envelope(
             execute_rename(
                 &state.pool,
                 Path::new(&workspace),
                 &target,
                 &new_name,
-                apply,
-                force,
-                timeout_ms,
+                RenameOptions {
+                    apply,
+                    force,
+                    timeout_ms,
+                    forbid_globs,
+                    expected_plan_hash,
+                },
             )
             .await?,
         ),
@@ -365,6 +418,66 @@ async fn dispatch_semantic_request(
 fn serialize_envelope<T: serde::Serialize>(val: T) -> Result<Value, AppError> {
     serde_json::to_value(val)
         .map_err(|e| AppError::backend(format!("Serialization error: {e}"), None))
+}
+
+async fn dispatch_reset_baseline(
+    state: &DaemonState,
+    session_id: Option<&str>,
+    workspace: Option<&str>,
+    files: &[String],
+) -> Result<Value, AppError> {
+    let started = Instant::now();
+    let sid = normalize_session_id(session_id);
+    let ws_root = match workspace {
+        Some(w) => Some(resolve_workspace_root(Path::new(w))?),
+        None => None,
+    };
+    let resolved_files = match (&ws_root, files.is_empty()) {
+        (Some(root), false) => {
+            let mut out = Vec::with_capacity(files.len());
+            for raw in files {
+                match resolve_in_workspace(root, Path::new(raw), false) {
+                    Ok(p) => out.push(p),
+                    Err(e) if e.category == "not_found" => {
+                        let fallback =
+                            lexical_in_workspace(root, Path::new(raw)).ok_or_else(|| {
+                                AppError::refused(
+                                    format!(
+                                        "Path `{raw}` escapes workspace root `{}`.",
+                                        root.display()
+                                    ),
+                                    None,
+                                )
+                            })?;
+                        out.push(fallback);
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            Some(out)
+        }
+        _ => None,
+    };
+    let cleared_entries = state.ledger.lock().await.clear_session(
+        &sid,
+        ws_root.as_deref(),
+        resolved_files.as_deref(),
+    );
+    let mut env = ResponseEnvelope::new(
+        "check.reset_baseline",
+        ws_root
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default(),
+        Confidence::Exact,
+        started.elapsed().as_millis() as u64,
+        ResetBaselineData {
+            session_id: sid,
+            cleared_entries,
+        },
+    );
+    env.backend = Some("daemon".into());
+    serialize_envelope(env)
 }
 
 async fn dispatch_status(state: &DaemonState) -> Result<Value, AppError> {
@@ -457,95 +570,6 @@ fn acquire_daemon_lock(path: &Path) -> Result<Option<File>, AppError> {
             None,
         )),
     }
-}
-
-fn secure_bound_socket(endpoint: &str) -> Result<(), AppError> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-        let p = Path::new(endpoint);
-        let meta = fs::symlink_metadata(p).map_err(|e| {
-            AppError::daemon(
-                "ipc_bind",
-                format!("Cannot stat bound socket `{endpoint}`: {e}"),
-                false,
-                None,
-            )
-        })?;
-        if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
-            return Err(AppError::refused(
-                format!("Bound IPC endpoint `{endpoint}` is not a safe Unix socket."),
-                None,
-            ));
-        }
-        fs::set_permissions(p, fs::Permissions::from_mode(0o600)).map_err(|e| {
-            let _ = fs::remove_file(p);
-            AppError::daemon(
-                "ipc_bind",
-                format!("Failed setting 0600 permissions on `{endpoint}`: {e}"),
-                false,
-                None,
-            )
-        })?;
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = endpoint;
-    }
-    Ok(())
-}
-
-fn cleanup_stale_socket(endpoint: &str) -> Result<(), AppError> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{FileTypeExt, MetadataExt};
-        let p = Path::new(endpoint);
-        if let Ok(meta) = fs::symlink_metadata(p) {
-            if meta.file_type().is_symlink() {
-                return Err(AppError::refused(
-                    format!("Refusing symlinked socket path `{endpoint}`."),
-                    None,
-                ));
-            }
-            let euid = crate::sys_unix::current_euid();
-            if meta.uid() != euid {
-                return Err(AppError::refused(
-                    format!("Refusing socket `{endpoint}` owned by uid {}.", meta.uid()),
-                    None,
-                ));
-            }
-            if meta.file_type().is_socket() {
-                let _ = fs::remove_file(p);
-            } else {
-                return Err(AppError::refused(
-                    format!("Refusing to unlink non-socket file at `{endpoint}`."),
-                    None,
-                ));
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = endpoint;
-    }
-    Ok(())
-}
-
-fn write_pid_file(path: &Path) -> Result<(), AppError> {
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && meta.file_type().is_symlink()
-    {
-        return Err(AppError::refused(
-            format!("Refusing symlinked PID file `{}`.", path.display()),
-            None,
-        ));
-    }
-    fs::write(path, format!("{}\n", std::process::id())).map_err(|e| {
-        AppError::backend(
-            format!("Failed writing PID file `{}`: {e}", path.display()),
-            None,
-        )
-    })
 }
 
 async fn wait_termination_signal() {

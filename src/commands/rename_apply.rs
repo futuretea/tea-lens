@@ -7,7 +7,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde_json::Value;
 
 use crate::error::{AppError, ExitStatus};
-use crate::protocol::Language;
 use crate::workspace::{
     lsp_pos_to_byte_offset_checked, path_from_uri, resolve_in_workspace, sha256_bytes,
 };
@@ -377,115 +376,6 @@ fn write_file_atomic(
     Ok(())
 }
 
-pub fn validate_new_identifier(lang: Language, name: &str) -> Result<(), AppError> {
-    if name.is_empty() {
-        return Err(AppError::usage("New symbol name cannot be empty.", None));
-    }
-    let mut chars = name.chars();
-    let first = chars.next().unwrap();
-    let allow_dollar = matches!(lang, Language::TypeScript | Language::JavaScript);
-    let valid_first = first.is_ascii_alphabetic() || first == '_' || (allow_dollar && first == '$');
-    let valid_rest =
-        chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || (allow_dollar && c == '$'));
-    if !valid_first || !valid_rest {
-        return Err(AppError::usage(
-            format!("Invalid {} identifier `{name}`.", lang.as_str()),
-            None,
-        ));
-    }
-    if reserved_keywords_for(lang).contains(&name) {
-        return Err(AppError::usage(
-            format!("`{name}` is a reserved {} keyword.", lang.as_str()),
-            None,
-        ));
-    }
-    Ok(())
-}
-
-fn reserved_keywords_for(lang: Language) -> &'static [&'static str] {
-    match lang {
-        Language::Rust => RUST_KEYWORDS,
-        Language::Go => GO_KEYWORDS,
-        Language::TypeScript | Language::JavaScript => TS_KEYWORDS,
-    }
-}
-
-const RUST_KEYWORDS: &[&str] = &[
-    "fn", "let", "mut", "pub", "struct", "enum", "trait", "impl", "match", "if", "else", "for",
-    "while", "loop", "return", "break", "continue", "self", "Self", "super", "crate", "type",
-    "const", "static", "mod", "use", "where", "async", "await", "move", "ref", "in", "as",
-    "unsafe", "extern", "dyn", "true", "false",
-];
-
-const GO_KEYWORDS: &[&str] = &[
-    "func",
-    "type",
-    "struct",
-    "interface",
-    "map",
-    "chan",
-    "go",
-    "defer",
-    "return",
-    "package",
-    "import",
-    "var",
-    "const",
-    "if",
-    "else",
-    "for",
-    "range",
-    "switch",
-    "case",
-    "default",
-    "select",
-    "break",
-    "continue",
-    "fallthrough",
-    "goto",
-];
-
-const TS_KEYWORDS: &[&str] = &[
-    "function",
-    "class",
-    "interface",
-    "type",
-    "const",
-    "let",
-    "var",
-    "return",
-    "import",
-    "export",
-    "default",
-    "if",
-    "else",
-    "for",
-    "while",
-    "switch",
-    "case",
-    "break",
-    "continue",
-    "new",
-    "this",
-    "super",
-    "true",
-    "false",
-    "null",
-    "undefined",
-    "typeof",
-    "void",
-    "delete",
-    "in",
-    "instanceof",
-    "async",
-    "await",
-    "yield",
-    "try",
-    "catch",
-    "finally",
-    "throw",
-];
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -551,14 +441,5 @@ mod tests {
             new_text: "x".into(),
         }];
         assert!(apply_edits_in_memory(src, &split_surrogate, "test.rs").is_err());
-    }
-
-    #[test]
-    fn rejects_reserved_keywords_and_invalid_identifiers() {
-        assert!(validate_new_identifier(Language::Rust, "valid_name").is_ok());
-        assert!(validate_new_identifier(Language::Rust, "return").is_err());
-        assert!(validate_new_identifier(Language::Go, "123bad").is_err());
-        assert!(validate_new_identifier(Language::TypeScript, "$ok1").is_ok());
-        assert!(validate_new_identifier(Language::Rust, "$nope").is_err());
     }
 }

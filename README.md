@@ -42,18 +42,18 @@ tea-lens inspect src/lib.rs::compute_score
 # 4. Grouped blast-radius analysis (implementations / callers / tests + completeness cross-check)
 tea-lens impact src/lib.rs::compute_score
 
-# 5. Incremental delta diagnostics after editing a file (with optional L1 dependent files)
-tea-lens check src/lib.rs --delta --dependents --fail-on-error
+# 5. Incremental delta diagnostics after editing a file (session-isolated, quiet when clean)
+tea-lens check src/lib.rs --delta --session main --quiet-when-clean --format agent
 
 # 6. Full workspace native compiler check (go build / tsc --noEmit / cargo check)
 tea-lens check --workspace --fail-on-error
 
-# 7. Semantic rename (dry-run preview by default; add --apply to write atomically)
+# 7. Semantic rename (dry-run returns plan_hash; --apply verifies plan_hash & --forbid-glob)
 tea-lens rename src/lib.rs::compute_score calc_score
-tea-lens rename src/lib.rs::compute_score calc_score --apply
+tea-lens rename src/lib.rs::compute_score calc_score --apply --plan-hash <hash>
 ```
 
-All commands support `--json` (pure JSON on stdout, structured error JSON on stderr) and `-C, --root <DIR>` to target another workspace directory.
+All commands support `--format <human|agent|json>` (`--json` is an alias for `--format json`, emitting pure JSON on stdout and structured error JSON on stderr) and `-C, --root <DIR>` to target another workspace directory.
 
 ## Daemon Management
 
@@ -61,6 +61,7 @@ The detached daemon starts lazily on the first L3 command (`inspect`, `impact`, 
 
 ```bash
 tea-lens daemon status
+tea-lens daemon endpoint --json
 tea-lens daemon warm [--language go|ts|rust]
 tea-lens daemon reload [--all] [--language go|ts|rust]
 tea-lens daemon logs [--lines 80]
