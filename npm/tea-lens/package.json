@@ -1,0 +1,44 @@
+{
+  "name": "@futuretea/tea-lens",
+  "version": "0.1.0",
+  "description": "Agent-native code intelligence CLI and detached semantic daemon: symbol-first navigation, delta diagnostics, and explicit completeness.",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/futuretea/tea-lens.git"
+  },
+  "homepage": "https://github.com/futuretea/tea-lens#readme",
+  "bugs": {
+    "url": "https://github.com/futuretea/tea-lens/issues"
+  },
+  "keywords": [
+    "lsp",
+    "code-intelligence",
+    "tree-sitter",
+    "cli",
+    "ai",
+    "agent",
+    "rust"
+  ],
+  "bin": {
+    "tea-lens": "bin/tea-lens.js"
+  },
+  "files": [
+    "bin/",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "optionalDependencies": {
+    "@futuretea/tea-lens-darwin-arm64": "0.1.0",
+    "@futuretea/tea-lens-darwin-x64": "0.1.0",
+    "@futuretea/tea-lens-linux-x64-gnu": "0.1.0",
+    "@futuretea/tea-lens-linux-arm64-gnu": "0.1.0",
+    "@futuretea/tea-lens-win32-x64-msvc": "0.1.0"
+  }
+}

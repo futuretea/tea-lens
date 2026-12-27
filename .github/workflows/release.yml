@@ -1,0 +1,519 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  validate:
+    name: Validate Tag & Version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      crate_version: ${{ steps.meta.outputs.crate_version }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
+      - name: Verify Cargo.toml, npm package versions, and tag format
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+
+          crate_version="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
+          if [[ ! "$crate_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Error: Cargo.toml version '$crate_version' is not valid semver." >&2
+            exit 1
+          fi
+
+          node scripts/stage-npm-packages.mjs --check-only --version "$crate_version"
+
+          is_prerelease="false"
+          if [[ "$crate_version" == *-* ]]; then
+            is_prerelease="true"
+          fi
+
+          if [[ "$EVENT_NAME" == "push" && "$REF_TYPE" == "tag" ]]; then
+            if [[ ! "$REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "Error: tag '$REF_NAME' must match v<semver> (e.g. v0.1.0 or v0.1.0-rc.1)." >&2
+              exit 1
+            fi
+            expected_tag="v${crate_version}"
+            if [[ "$REF_NAME" != "$expected_tag" ]]; then
+              echo "Error: tag '$REF_NAME' does not match Cargo.toml version '$expected_tag'." >&2
+              exit 1
+            fi
+            release_tag="$REF_NAME"
+          else
+            release_tag="v${crate_version}-dry-run"
+            is_prerelease="false"
+          fi
+
+          echo "crate_version=$crate_version" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$release_tag" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=$is_prerelease" >> "$GITHUB_OUTPUT"
+          echo "Validated release_tag=$release_tag crate_version=$crate_version is_prerelease=$is_prerelease"
+
+      - name: Verify release credentials are configured
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$NPM_TOKEN" ]]; then
+            echo "Error: NPM_TOKEN secret is not configured; aborting before build/release." >&2
+            exit 1
+          fi
+
+  secret-scan:
+    name: Secret Scan (gitleaks)
+    needs: validate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install gitleaks v8.30.1 (checksum-verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/gitleaks.tar.gz \
+            https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  /tmp/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+          sudo install -m 0755 /tmp/gitleaks /usr/local/bin/gitleaks
+          rm -f /tmp/gitleaks.tar.gz /tmp/gitleaks
+      - name: Scan working tree and full git history
+        shell: bash
+        run: |
+          set -euo pipefail
+          gitleaks dir --redact .
+          gitleaks git --redact .
+
+  test:
+    name: Pre-release Test (${{ matrix.os }})
+    needs: validate
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Run full test suite
+        run: cargo test --locked
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: validate
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            bin: tea-lens
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            bin: tea-lens
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+            bin: tea-lens
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            bin: tea-lens
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            bin: tea-lens.exe
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build, smoke-test, and package (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          RELEASE_TAG: ${{ needs.validate.outputs.release_tag }}
+          CRATE_VERSION: ${{ needs.validate.outputs.crate_version }}
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          set -euo pipefail
+
+          cargo build --release --locked --target "$TARGET"
+          bin="target/${TARGET}/release/tea-lens"
+
+          if [[ "$TARGET" == *-apple-darwin ]]; then
+            expected_arch="${TARGET%%-*}"
+            if [[ "$expected_arch" == "aarch64" ]]; then
+              expected_arch="arm64"
+            fi
+            actual_arch="$(lipo -archs "$bin")"
+            echo "Mach-O arch: $actual_arch (expected: $expected_arch)"
+            if [[ "$actual_arch" != "$expected_arch" ]]; then
+              echo "Error: unexpected Mach-O arch '$actual_arch' for $TARGET" >&2
+              exit 1
+            fi
+          fi
+
+          host_arch="$(uname -m)"
+          run_smoke="true"
+          if [[ "$TARGET" == "x86_64-apple-darwin" && "$host_arch" != "x86_64" ]]; then
+            if ! arch -x86_64 /usr/bin/true >/dev/null 2>&1; then
+              run_smoke="false"
+              echo "Skipping runtime smoke-test for cross-compiled $TARGET (Rosetta 2 unavailable on $host_arch runner)."
+            fi
+          fi
+
+          if [[ "$run_smoke" == "true" ]]; then
+            version_out="$("$bin" --version)"
+            echo "Smoke test --version: $version_out"
+            if [[ "$version_out" != *"tea-lens ${CRATE_VERSION}"* ]]; then
+              echo "Error: unexpected --version output: $version_out" >&2
+              exit 1
+            fi
+
+            endpoint_out="$("$bin" daemon endpoint --json)"
+            if [[ "$endpoint_out" != *'"endpoint"'* ]]; then
+              echo "Error: 'tea-lens daemon endpoint --json' returned unexpected output: $endpoint_out" >&2
+              exit 1
+            fi
+          fi
+
+          stage_dir="tea-lens-${RELEASE_TAG}-${TARGET}"
+          mkdir -p "dist/${stage_dir}" "dist/bin/${TARGET}" out
+          cp "$bin" LICENSE README.md "dist/${stage_dir}/"
+          chmod 0755 "dist/${stage_dir}/tea-lens"
+          cp "$bin" "dist/bin/${TARGET}/tea-lens"
+          chmod 0755 "dist/bin/${TARGET}/tea-lens"
+          tar -czf "out/${stage_dir}.tar.gz" -C dist "$stage_dir"
+          ls -lh "out/${stage_dir}.tar.gz"
+
+      - name: Build, smoke-test, and package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+          RELEASE_TAG: ${{ needs.validate.outputs.release_tag }}
+          CRATE_VERSION: ${{ needs.validate.outputs.crate_version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          cargo build --release --locked --target $env:TARGET
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $bin = "target\$($env:TARGET)\release\tea-lens.exe"
+
+          $versionOut = (& $bin --version) -join "`n"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "Smoke test --version: $versionOut"
+          if ($versionOut -notlike "*tea-lens $($env:CRATE_VERSION)*") {
+            Write-Error "Unexpected --version output: $versionOut"
+            exit 1
+          }
+
+          $endpointOut = (& $bin daemon endpoint --json) -join "`n"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ($endpointOut -notlike '*"endpoint"*') {
+            Write-Error "'tea-lens daemon endpoint --json' returned unexpected output: $endpointOut"
+            exit 1
+          }
+
+          $stageDir = "tea-lens-$($env:RELEASE_TAG)-$($env:TARGET)"
+          $stagePath = Join-Path "dist" $stageDir
+          $rawBinDir = Join-Path "dist\bin" $env:TARGET
+          New-Item -ItemType Directory -Force -Path $stagePath, $rawBinDir, "out" | Out-Null
+          Copy-Item $bin, "LICENSE", "README.md" -Destination $stagePath
+          Copy-Item $bin -Destination (Join-Path $rawBinDir "tea-lens.exe")
+
+          $archivePath = Join-Path "out" "${stageDir}.zip"
+          Compress-Archive -Path $stagePath -DestinationPath $archivePath -Force
+          Get-Item $archivePath | Format-List Name, Length
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: build-${{ matrix.target }}
+          path: out/*
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 7
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: bin-${{ matrix.target }}
+          path: dist/bin/${{ matrix.target }}/${{ matrix.bin }}
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 7
+
+  checksums:
+    name: Generate SHA256SUMS
+    needs: [validate, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: build-*
+          path: dist
+          merge-multiple: true
+
+      - name: Verify archive count and generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cd dist
+          mapfile -t archives < <(find . -maxdepth 1 -type f \( -name '*.tar.gz' -o -name '*.zip' \) -printf '%f\n' | LC_ALL=C sort)
+          if [[ "${#archives[@]}" -ne 5 ]]; then
+            echo "Error: expected 5 release archives, found ${#archives[@]}: ${archives[*]}" >&2
+            exit 1
+          fi
+
+          sha256sum "${archives[@]}" > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-bundle
+          path: dist/*
+          overwrite: true
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish GitHub Release
+    needs: [validate, secret-scan, test, checksums]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-bundle
+          path: dist
+
+      - name: Verify checksums and create GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.validate.outputs.release_tag }}
+          IS_PRERELEASE: ${{ needs.validate.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+
+          args=(
+            "$RELEASE_TAG"
+            dist/*.tar.gz
+            dist/*.zip
+            dist/SHA256SUMS.txt
+            --repo "$GH_REPO"
+            --verify-tag
+            --title "$RELEASE_TAG"
+            --generate-notes
+          )
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
+            args+=(--prerelease)
+          fi
+
+          gh release create "${args[@]}"
+
+  publish-npm:
+    name: Publish npm Packages
+    needs: [validate, secret-scan, test, build, publish]
+    if: ${{ !cancelled() && needs.validate.result == 'success' && needs.secret-scan.result == 'success' && needs.test.result == 'success' && needs.build.result == 'success' && (github.event_name == 'workflow_dispatch' || needs.publish.result == 'success') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: bin-aarch64-apple-darwin
+          path: dist/artifacts/aarch64-apple-darwin
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: bin-x86_64-apple-darwin
+          path: dist/artifacts/x86_64-apple-darwin
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: bin-x86_64-unknown-linux-gnu
+          path: dist/artifacts/x86_64-unknown-linux-gnu
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: bin-aarch64-unknown-linux-gnu
+          path: dist/artifacts/aarch64-unknown-linux-gnu
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: bin-x86_64-pc-windows-msvc
+          path: dist/artifacts/x86_64-pc-windows-msvc
+
+      - name: Stage npm platform & wrapper packages
+        shell: bash
+        env:
+          VERSION: ${{ needs.validate.outputs.crate_version }}
+        run: |
+          set -euo pipefail
+          node scripts/stage-npm-packages.mjs \
+            --version "$VERSION" \
+            --artifacts-dir dist/artifacts \
+            --out-dir dist/npm
+
+      - name: Dry-run pack & launcher smoke test
+        shell: bash
+        env:
+          VERSION: ${{ needs.validate.outputs.crate_version }}
+        run: |
+          set -euo pipefail
+          for dir in \
+            dist/npm/tea-lens-darwin-arm64 \
+            dist/npm/tea-lens-darwin-x64 \
+            dist/npm/tea-lens-linux-x64-gnu \
+            dist/npm/tea-lens-linux-arm64-gnu \
+            dist/npm/tea-lens-win32-x64-msvc \
+            dist/npm/tea-lens; do
+            echo "=== npm pack --dry-run: $dir ==="
+            (cd "$dir" && npm pack --dry-run)
+          done
+          smoke_dir="$(mktemp -d)"
+          trap 'rm -rf "$smoke_dir"' EXIT
+          cp -R dist/npm/tea-lens "$smoke_dir/tea-lens"
+          mkdir -p "$smoke_dir/tea-lens/node_modules/@futuretea"
+          cp -R dist/npm/tea-lens-linux-x64-gnu "$smoke_dir/tea-lens/node_modules/@futuretea/tea-lens-linux-x64-gnu"
+          version_out="$(node "$smoke_dir/tea-lens/bin/tea-lens.js" --version)"
+          echo "npm launcher --version: $version_out"
+          if [[ "$version_out" != *"tea-lens ${VERSION}"* ]]; then
+            echo "Error: unexpected npm launcher --version output: $version_out" >&2
+            exit 1
+          fi
+          endpoint_out="$(node "$smoke_dir/tea-lens/bin/tea-lens.js" daemon endpoint --json)"
+          if [[ "$endpoint_out" != *'"endpoint"'* ]]; then
+            echo "Error: npm launcher 'daemon endpoint --json' returned unexpected output: $endpoint_out" >&2
+            exit 1
+          fi
+
+      - name: Publish platform packages then @futuretea/tea-lens
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          VERSION: ${{ needs.validate.outputs.crate_version }}
+          IS_PRERELEASE: ${{ needs.validate.outputs.is_prerelease }}
+          REPO_PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$NODE_AUTH_TOKEN" ]]; then
+            echo "Error: NPM_TOKEN secret is not configured; cannot publish @futuretea/tea-lens." >&2
+            exit 1
+          fi
+          publish_args=(--access public --ignore-scripts)
+          if [[ "$REPO_PRIVATE" != "true" ]]; then
+            publish_args+=(--provenance)
+          fi
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
+            publish_args+=(--tag next)
+          fi
+          publish_pkg() {
+            local dir="$1"
+            local pkg
+            pkg="$(node -p "JSON.parse(require('fs').readFileSync(process.argv[1], 'utf8')).name" "$dir/package.json")"
+            if npm view "${pkg}@${VERSION}" version >/dev/null 2>&1; then
+              echo "Skipping ${pkg}@${VERSION} (already published)."
+              return 0
+            fi
+            echo "Publishing ${pkg}@${VERSION} from $dir ..."
+            (cd "$dir" && npm publish "${publish_args[@]}")
+          }
+          for dir in \
+            dist/npm/tea-lens-darwin-arm64 \
+            dist/npm/tea-lens-darwin-x64 \
+            dist/npm/tea-lens-linux-x64-gnu \
+            dist/npm/tea-lens-linux-arm64-gnu \
+            dist/npm/tea-lens-win32-x64-msvc; do
+            publish_pkg "$dir"
+          done
+          publish_pkg dist/npm/tea-lens
+
+  publish-homebrew:
+    name: Trigger Homebrew Tap Sync
+    needs: [validate, publish]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.validate.outputs.is_prerelease != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - name: Dispatch release-published event to futuretea/homebrew-tap
+        shell: bash
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          RELEASE_TAG: ${{ needs.validate.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$HOMEBREW_TAP_TOKEN" ]]; then
+            echo "::warning::HOMEBREW_TAP_TOKEN is not configured; futuretea/homebrew-tap will sync on schedule or manual workflow_dispatch."
+            exit 0
+          fi
+          payload="$(jq -n --arg formula "tea-lens" --arg tag "$RELEASE_TAG" \
+            '{event_type: "release-published", client_payload: {formula: $formula, tag: $tag}}')"
+          curl --fail-with-body -sS -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer ${HOMEBREW_TAP_TOKEN}" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/futuretea/homebrew-tap/dispatches" \
+            -d "$payload"

@@ -1,0 +1,120 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  fmt-and-clippy:
+    name: Format & Clippy
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+
+  test-matrix:
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: ${{ matrix.os == 'windows-latest' && 'clippy' || '' }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Clippy (Windows #[cfg(windows)] coverage)
+        if: matrix.os == 'windows-latest'
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Build and run full test suite
+        run: cargo test --locked
+
+  secret-scan:
+    name: Secret Scan (gitleaks)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install gitleaks v8.30.1 (checksum-verified)
+        run: |
+          curl -fsSL -o /tmp/gitleaks.tar.gz \
+            https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
+          echo "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb  /tmp/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+          sudo install -m 0755 /tmp/gitleaks /usr/local/bin/gitleaks
+          rm -f /tmp/gitleaks.tar.gz /tmp/gitleaks
+      - name: Scan working tree (and PR commit range)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          gitleaks dir --redact .
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            gitleaks git --redact --log-opts="${PR_BASE_SHA}..${HEAD_SHA}" .
+          fi
+
+  npm-packaging:
+    name: npm Packaging & Launcher Smoke Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+
+      - name: Verify Cargo.toml and npm package versions match
+        run: node scripts/stage-npm-packages.mjs --check-only
+
+      - name: Build binary and smoke-test npm staging & launcher
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked --bin tea-lens
+          mkdir -p dist/ci-artifacts/x86_64-unknown-linux-gnu
+          cp target/debug/tea-lens dist/ci-artifacts/x86_64-unknown-linux-gnu/tea-lens
+          node scripts/stage-npm-packages.mjs \
+            --artifacts-dir dist/ci-artifacts \
+            --out-dir dist/npm \
+            --only linux-x64-gnu
+          (cd dist/npm/tea-lens-linux-x64-gnu && npm pack --dry-run)
+          (cd dist/npm/tea-lens && npm pack --dry-run)
+          mkdir -p dist/npm/tea-lens/node_modules/@futuretea
+          cp -R dist/npm/tea-lens-linux-x64-gnu dist/npm/tea-lens/node_modules/@futuretea/tea-lens-linux-x64-gnu
+          node dist/npm/tea-lens/bin/tea-lens.js --version
+          node dist/npm/tea-lens/bin/tea-lens.js daemon endpoint --json >/dev/null
