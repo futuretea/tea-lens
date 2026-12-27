@@ -565,6 +565,9 @@ fn spawn_detached_daemon(state_dir: &Path) -> Result<Option<StartLockGuard>, App
     #[cfg(unix)]
     crate::sys_unix::configure_detached_session(&mut cmd);
 
+    #[cfg(windows)]
+    crate::sys_unix::configure_detached_windows(&mut cmd);
+
     cmd.spawn().map_err(|e| {
         AppError::daemon(
             "daemon_spawn",
