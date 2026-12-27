@@ -136,21 +136,36 @@ pub fn resolve_in_workspace(
     Ok(canon_target)
 }
 
+/// Strip Windows verbatim path prefixes (`\\?\` / `\\?\UNC\`) for lexical path comparison.
+fn strip_windows_verbatim(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{unc}"))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
 /// Lexically confine a (potentially deleted) file path inside `canonical_root` without `..` traversal.
 pub fn lexical_in_workspace(canonical_root: &Path, raw: &Path) -> Option<PathBuf> {
-    let mut out = if raw.is_absolute() {
+    let norm_root = strip_windows_verbatim(canonical_root);
+    let norm_raw = strip_windows_verbatim(raw);
+    let mut out = if norm_raw.is_absolute() {
         PathBuf::new()
     } else {
-        canonical_root.to_path_buf()
+        norm_root.clone()
     };
-    for comp in raw.components() {
+    for comp in norm_raw.components() {
         match comp {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => return None,
+            Component::CurDir => {}
+            Component::ParentDir => return None,
             other => out.push(other.as_os_str()),
         }
     }
-    out.starts_with(canonical_root).then_some(out)
+    let rel = out.strip_prefix(&norm_root).ok()?;
+    Some(canonical_root.join(rel))
 }
 
 fn verify_no_workspace_symlinks(
@@ -212,9 +227,28 @@ fn refuse_if_symlink(path: &Path) -> Result<(), AppError> {
 }
 
 /// Format `path` relative to `workspace_root` using forward slashes when confined inside it.
+/// Handles non-canonical LSP file URI paths (e.g. Windows `C:\...` vs canonical `\\?\C:\...`,
+/// drive-letter casing, and OS symlink aliases such as macOS `/var` -> `/private/var`).
 pub fn relative_display(workspace_root: &Path, path: &Path) -> String {
-    let rel = path.strip_prefix(workspace_root).unwrap_or(path);
-    normalize_path_slashes(rel)
+    if let Ok(rel) = path.strip_prefix(workspace_root) {
+        return normalize_path_slashes(rel);
+    }
+    if let Some(canon) = canonicalize_existing_path(path) {
+        if let Ok(rel) = canon.strip_prefix(workspace_root) {
+            return normalize_path_slashes(rel);
+        }
+        if let Some(canon_root) = canonicalize_existing_path(workspace_root)
+            && let Ok(rel) = canon.strip_prefix(&canon_root)
+        {
+            return normalize_path_slashes(rel);
+        }
+    }
+    let norm_root = strip_windows_verbatim(workspace_root);
+    let norm_path = strip_windows_verbatim(path);
+    if let Ok(rel) = norm_path.strip_prefix(&norm_root) {
+        return normalize_path_slashes(rel);
+    }
+    normalize_path_slashes(path)
 }
 
 pub fn normalize_path_slashes(path: &Path) -> String {
@@ -456,5 +490,27 @@ mod tests {
         assert!(is_test_file("src/app.spec.tsx"));
         assert!(is_test_file("tests/integration.rs"));
         assert!(!is_test_file("src/provider.ts"));
+    }
+
+    #[test]
+    fn strips_windows_verbatim_prefixes_and_confines_lexically() {
+        assert_eq!(
+            strip_windows_verbatim(Path::new(r"\\?\C:\repo\src\lib.rs")),
+            PathBuf::from(r"C:\repo\src\lib.rs")
+        );
+        assert_eq!(
+            strip_windows_verbatim(Path::new(r"\\?\UNC\server\share\a.rs")),
+            PathBuf::from(r"\\server\share\a.rs")
+        );
+        let root = Path::new("/tmp/ws-root");
+        assert_eq!(
+            lexical_in_workspace(root, Path::new("src/deleted.rs")),
+            Some(PathBuf::from("/tmp/ws-root/src/deleted.rs"))
+        );
+        assert_eq!(lexical_in_workspace(root, Path::new("../escape.rs")), None);
+        assert_eq!(
+            lexical_in_workspace(root, Path::new("/tmp/other/a.rs")),
+            None
+        );
     }
 }

@@ -13,7 +13,7 @@ flowchart TD
     runtime["runtime (src/daemon/ipc.rs, pool.rs, sync.rs, diagnostics.rs, ledger.rs)<br/>IPC client/autostart, worker pool, Disk-First sync, Pull/Push convergence, delta ledger"]
     lsp["lsp (src/lsp/**)<br/>Content-Length framing, async LspClient, message dispatch, backend resolution"]
     analysis["analysis (src/syntax/**, src/completeness.rs)<br/>Pure offline L1 tree-sitter AST, SymbolQuery resolution, whole-word completeness"]
-    foundation["foundation (src/protocol.rs, error.rs, workspace.rs, cli.rs, sys_unix.rs)<br/>JSON envelope, exit codes, sanitization, confinement, UTF-16 math, audited Unix FFI"]
+    foundation["foundation (src/protocol.rs, error.rs, workspace.rs, cli.rs, sys_unix.rs)<br/>JSON envelope, exit codes, sanitization, confinement, UTF-16 math, audited OS FFI"]
 
     server --> commands
     server --> runtime
