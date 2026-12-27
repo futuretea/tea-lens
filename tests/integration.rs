@@ -1,0 +1,846 @@
+mod common;
+
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Output};
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+use tempfile::TempDir;
+
+const TEA_LENS_BIN: &str = env!("CARGO_BIN_EXE_tea-lens");
+
+struct TestEnv {
+    home: TempDir,
+    lsp_override: Option<(&'static str, String)>,
+}
+
+impl TestEnv {
+    fn new(lsp_override: Option<(&'static str, String)>) -> Self {
+        Self {
+            home: tempfile::tempdir().expect("create temp TEA_LENS_HOME"),
+            lsp_override,
+        }
+    }
+
+    fn run(&self, cwd: &Path, args: &[&str]) -> Output {
+        let mut cmd = Command::new(TEA_LENS_BIN);
+        cmd.current_dir(cwd)
+            .args(args)
+            .env("TEA_LENS_HOME", self.home.path())
+            .env_remove("TEA_LENS_GO_LSP")
+            .env_remove("TEA_LENS_TS_LSP")
+            .env_remove("TEA_LENS_RUST_LSP");
+        if let Some((k, v)) = &self.lsp_override {
+            cmd.env(k, v);
+        }
+        cmd.output().expect("spawn tea-lens")
+    }
+
+    fn run_json(&self, cwd: &Path, args: &[&str]) -> (i32, Value) {
+        let mut full = args.to_vec();
+        full.push("--json");
+        let out = self.run(cwd, &full);
+        let code = out.status.code().unwrap_or(-1);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let raw = if !stdout.trim().is_empty() {
+            stdout.as_ref()
+        } else {
+            stderr.as_ref()
+        };
+        let parsed: Value = serde_json::from_str(raw).unwrap_or_else(|e| {
+            panic!("Invalid JSON (exit {code}): {e}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}")
+        });
+        (code, parsed)
+    }
+}
+
+impl Drop for TestEnv {
+    fn drop(&mut self) {
+        let _ = Command::new(TEA_LENS_BIN)
+            .args(["daemon", "stop"])
+            .env("TEA_LENS_HOME", self.home.path())
+            .output();
+    }
+}
+
+fn mock_lsp_cmd(extra_flags: &str) -> String {
+    let exe = std::env::current_exe().expect("current test exe");
+    if extra_flags.is_empty() {
+        format!("{} --mock-lsp", exe.display())
+    } else {
+        format!("{} --mock-lsp {extra_flags}", exe.display())
+    }
+}
+
+fn init_rust_fixture() -> TempDir {
+    let dir = tempfile::tempdir().expect("create fixture dir");
+    fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::create_dir_all(dir.path().join("src")).unwrap();
+    fs::create_dir_all(dir.path().join("tests")).unwrap();
+    fs::write(
+        dir.path().join("src/lib.rs"),
+        "pub mod impl_worker;\npub mod caller;\n\npub fn compute_score(x: u32) -> u32 {\n    x + 1\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("src/impl_worker.rs"),
+        "use crate::compute_score;\npub fn run_impl() -> u32 { compute_score(10) }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("src/caller.rs"),
+        "use crate::compute_score;\npub fn call_site() -> u32 { compute_score(20) }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("tests/basic_test.rs"),
+        "#[test]\nfn it_works() { assert_eq!(fixture::compute_score(1), 2); }\n",
+    )
+    .unwrap();
+    dir
+}
+
+fn test_outline_and_doctor_no_daemon_spawn() {
+    let fixture = init_rust_fixture();
+    let env = TestEnv::new(None);
+
+    let (code, outline) = env.run_json(fixture.path(), &["outline", "src/lib.rs", "--exported"]);
+    assert_eq!(code, 0);
+    assert_eq!(outline["command"], "outline");
+    assert_eq!(outline["confidence"], "exact");
+    assert_eq!(outline["backend"], "tree-sitter");
+    let items = outline["data"]["files"][0]["items"].as_array().unwrap();
+    assert!(items.iter().any(|i| i["name"] == "compute_score"));
+
+    // Verify outline did NOT start the daemon.
+    let (doc_code, doctor) = env.run_json(fixture.path(), &["doctor"]);
+    assert_eq!(doc_code, 0);
+    assert_eq!(doctor["data"]["daemon_running"], false);
+}
+
+fn test_inspect_and_impact_completeness_and_retry() {
+    let fixture = init_rust_fixture();
+
+    // 1. Exact mode with ContentModified (-32801) once-retry.
+    let env_exact = TestEnv::new(Some(("TEA_LENS_RUST_LSP", mock_lsp_cmd("--retry-once"))));
+    let (code, inspect) =
+        env_exact.run_json(fixture.path(), &["inspect", "src/lib.rs::compute_score"]);
+    assert_eq!(code, 0, "inspect failed: {inspect}");
+    assert_eq!(inspect["confidence"], "exact");
+    assert!(
+        inspect["data"]["signature"]
+            .as_str()
+            .unwrap()
+            .contains("compute_score")
+    );
+    assert!(
+        inspect["data"]["snippet"]
+            .as_str()
+            .unwrap()
+            .contains("compute_score")
+    );
+    assert!(inspect["data"]["reference_count"].as_u64().unwrap() >= 3);
+
+    let (imp_code, impact) =
+        env_exact.run_json(fixture.path(), &["impact", "src/lib.rs::compute_score"]);
+    assert_eq!(imp_code, 0, "impact failed: {impact}");
+    assert_eq!(impact["confidence"], "exact");
+    assert!(impact["data"]["implementations"]["total"].as_u64().unwrap() >= 1);
+    assert!(impact["data"]["callers"]["total"].as_u64().unwrap() >= 1);
+    assert!(impact["data"]["tests"]["total"].as_u64().unwrap() >= 1);
+
+    // 2. Incomplete index omitting caller.rs -> completeness cross-check MUST downgrade to `partial`!
+    let env_partial = TestEnv::new(Some((
+        "TEA_LENS_RUST_LSP",
+        mock_lsp_cmd("--omit-file=caller.rs"),
+    )));
+    let (p_code, p_impact) =
+        env_partial.run_json(fixture.path(), &["impact", "src/lib.rs::compute_score"]);
+    assert_eq!(p_code, 0);
+    assert_eq!(p_impact["confidence"], "partial");
+    assert!(
+        p_impact["data"]["completeness"]["uncovered_count"]
+            .as_u64()
+            .unwrap()
+            >= 1
+    );
+    let samples = p_impact["data"]["completeness"]["samples"]
+        .as_array()
+        .unwrap();
+    assert!(
+        samples
+            .iter()
+            .any(|s| s.as_str().unwrap().contains("caller.rs")),
+        "expected caller.rs in uncovered samples: {samples:?}"
+    );
+}
+
+fn test_check_delta_line_shift_pull_and_deferred_push() {
+    let fixture = init_rust_fixture();
+    let target = fixture.path().join("src/caller.rs");
+
+    // 1. Pull mode: baseline -> line shift (0 delta!) -> introduce error (exit 2) -> fix error (resolved).
+    let env_pull = TestEnv::new(Some(("TEA_LENS_RUST_LSP", mock_lsp_cmd("--mode=pull"))));
+    fs::write(
+        &target,
+        "pub fn alpha() {\n    let a = 1; // DIAG:E0308:preexisting type mismatch\n}\n",
+    )
+    .unwrap();
+    let (c1, r1) = env_pull.run_json(fixture.path(), &["check", "src/caller.rs", "--delta"]);
+    assert_eq!(c1, 0);
+    assert_eq!(r1["confidence"], "exact");
+    assert_eq!(r1["data"]["error_count"], 1);
+    assert_eq!(r1["data"]["introduced"].as_array().unwrap().len(), 1);
+
+    // Shift lines down by inserting 4 comment lines above `alpha()` without fixing or adding errors.
+    fs::write(
+        &target,
+        "// line 1\n// line 2\n// line 3\n// line 4\npub fn alpha() {\n    let a = 1; // DIAG:E0308:preexisting type mismatch\n}\n",
+    )
+    .unwrap();
+    let (c2, r2) = env_pull.run_json(fixture.path(), &["check", "src/caller.rs", "--delta"]);
+    assert_eq!(c2, 0);
+    assert_eq!(
+        r2["data"]["introduced"].as_array().unwrap().len(),
+        0,
+        "line shift must not cause false introduced: {r2}"
+    );
+    assert_eq!(
+        r2["data"]["resolved"].as_array().unwrap().len(),
+        0,
+        "line shift must not cause false resolved: {r2}"
+    );
+    assert_eq!(r2["data"]["error_count"], 1);
+
+    // Introduce a brand-new error and pass --fail-on-error (expect exit code 2).
+    fs::write(
+        &target,
+        "// line 1\n// line 2\n// line 3\n// line 4\npub fn alpha() {\n    let a = 1; // DIAG:E0308:preexisting type mismatch\n    let b = 2; // DIAG:E0425:unknown value b\n}\n",
+    )
+    .unwrap();
+    let (c3, r3) = env_pull.run_json(
+        fixture.path(),
+        &["check", "src/caller.rs", "--delta", "--fail-on-error"],
+    );
+    assert_eq!(c3, 2, "fail-on-error must return exit code 2");
+    assert_eq!(r3["data"]["error_count"], 2);
+    let intro = r3["data"]["introduced"].as_array().unwrap();
+    assert_eq!(intro.len(), 1);
+    assert!(
+        intro[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("unknown value b")
+    );
+
+    // Resolve the introduced error.
+    fs::write(
+        &target,
+        "// line 1\n// line 2\n// line 3\n// line 4\npub fn alpha() {\n    let a = 1; // DIAG:E0308:preexisting type mismatch\n}\n",
+    )
+    .unwrap();
+    let (c4, r4) = env_pull.run_json(fixture.path(), &["check", "src/caller.rs", "--delta"]);
+    assert_eq!(c4, 0);
+    assert_eq!(r4["data"]["introduced"].as_array().unwrap().len(), 0);
+    let resolved = r4["data"]["resolved"].as_array().unwrap();
+    assert_eq!(resolved.len(), 1);
+    assert!(
+        resolved[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("unknown value b")
+    );
+
+    // 2. Push mode with delay > --wait-ms -> deferred: true -> still-pending re-check stays deferred -> next call delivers error.
+    let env_push = TestEnv::new(Some((
+        "TEA_LENS_RUST_LSP",
+        mock_lsp_cmd("--mode=push --delay-ms=700"),
+    )));
+    fs::write(&target, "pub fn clean_fn() {}\n").unwrap();
+    let (p0, r_p0) = env_push.run_json(
+        fixture.path(),
+        &["check", "src/caller.rs", "--delta", "--wait-ms", "1500"],
+    );
+    assert_eq!(p0, 0);
+    assert_eq!(r_p0["data"]["deferred"], false);
+    assert_eq!(r_p0["data"]["error_count"], 0);
+
+    // Edit file to add error, then query with short --wait-ms 150 -> must NOT block, returns deferred: true.
+    fs::write(
+        &target,
+        "pub fn clean_fn() {\n    let bad = 1; // DIAG:E0999:delayed boom\n}\n",
+    )
+    .unwrap();
+    let (p1, r_p1) = env_push.run_json(
+        fixture.path(),
+        &["check", "src/caller.rs", "--delta", "--wait-ms", "150"],
+    );
+    assert_eq!(p1, 0);
+    assert_eq!(
+        r_p1["data"]["deferred"], true,
+        "expected deferred=true: {r_p1}"
+    );
+    assert_eq!(r_p1["confidence"], "warming");
+
+    // Re-check immediately BEFORE the 700ms push arrives (file unchanged on disk):
+    // MUST STILL report deferred=true instead of falsely serving stale v1 cache as `exact`!
+    let (p1b, r_p1b) = env_push.run_json(
+        fixture.path(),
+        &["check", "src/caller.rs", "--delta", "--wait-ms", "120"],
+    );
+    assert_eq!(p1b, 0);
+    assert_eq!(
+        r_p1b["data"]["deferred"], true,
+        "still-pending v2 must NOT falsely return stale v1 as exact: {r_p1b}"
+    );
+    assert_eq!(r_p1b["confidence"], "warming");
+
+    // Wait for background push notification to land in daemon, then next check delivers `introduced`.
+    std::thread::sleep(Duration::from_millis(800));
+    let (p2, r_p2) = env_push.run_json(
+        fixture.path(),
+        &["check", "src/caller.rs", "--delta", "--wait-ms", "1000"],
+    );
+    assert_eq!(p2, 0);
+    assert_eq!(r_p2["data"]["deferred"], false);
+    assert_eq!(r_p2["data"]["error_count"], 1);
+    let delayed_intro = r_p2["data"]["introduced"].as_array().unwrap();
+    assert_eq!(
+        delayed_intro.len(),
+        1,
+        "deferred error must appear in introduced on next check: {r_p2}"
+    );
+    assert!(
+        delayed_intro[0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("delayed boom")
+    );
+
+    // 3. Same-size immediate edit (identical byte length within same mtime tick) MUST be detected!
+    fs::write(
+        &target,
+        "pub fn clean_fn() {\n    let bad = 2; // DIAG:E0888:samelen edit\n}\n",
+    )
+    .unwrap();
+    let (p3, r_p3) = env_push.run_json(
+        fixture.path(),
+        &["check", "src/caller.rs", "--delta", "--wait-ms", "1500"],
+    );
+    assert_eq!(p3, 0);
+    assert_eq!(r_p3["data"]["deferred"], false);
+    assert!(
+        r_p3["data"]["introduced"][0]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("samelen edit"),
+        "same-size fast edit must trigger didChange: {r_p3}"
+    );
+
+    // 4. Pull-mode timeout returns deferred=true promptly without falling through to a second wait.
+    let env_slow_pull = TestEnv::new(Some((
+        "TEA_LENS_RUST_LSP",
+        mock_lsp_cmd("--mode=pull --delay-ms=700"),
+    )));
+    let t_pull = Instant::now();
+    let (cp, rp) = env_slow_pull.run_json(
+        fixture.path(),
+        &["check", "src/caller.rs", "--delta", "--wait-ms", "200"],
+    );
+    assert_eq!(cp, 0);
+    assert_eq!(
+        rp["data"]["deferred"], true,
+        "slow pull must return deferred: {rp}"
+    );
+    assert_eq!(rp["confidence"], "warming");
+    assert!(
+        t_pull.elapsed() < Duration::from_secs(3),
+        "slow pull should not stall indefinitely"
+    );
+}
+
+fn test_rename_dry_run_safety_gates_utf16_and_confinement() {
+    let fixture = init_rust_fixture();
+    // Put CJK + surrogate-pair emoji BEFORE the symbol on the same line to verify UTF-16 byte offsets!
+    fs::write(
+        fixture.path().join("src/caller.rs"),
+        "use crate::compute_score;\npub fn call_site() -> u32 { let _ = \"中🚀\"; compute_score(20) }\n",
+    )
+    .unwrap();
+
+    // 1. Default dry-run previews edits without touching disk.
+    let env_exact = TestEnv::new(Some(("TEA_LENS_RUST_LSP", mock_lsp_cmd(""))));
+    let (c_dry, dry) = env_exact.run_json(
+        fixture.path(),
+        &["rename", "src/lib.rs::compute_score", "calc_total"],
+    );
+    assert_eq!(c_dry, 0, "dry-run failed: {dry}");
+    assert_eq!(dry["data"]["applied"], false);
+    assert_eq!(dry["confidence"], "exact");
+    assert!(dry["data"]["total_edits"].as_u64().unwrap() >= 4);
+    assert!(
+        fs::read_to_string(fixture.path().join("src/lib.rs"))
+            .unwrap()
+            .contains("compute_score"),
+        "dry-run must NOT modify disk"
+    );
+
+    // 2. Partial index refuses --apply with exit code 4 unless --force is passed.
+    let env_partial = TestEnv::new(Some((
+        "TEA_LENS_RUST_LSP",
+        mock_lsp_cmd("--omit-file=caller.rs"),
+    )));
+    let (c_refuse, refuse) = env_partial.run_json(
+        fixture.path(),
+        &[
+            "rename",
+            "src/lib.rs::compute_score",
+            "calc_total",
+            "--apply",
+        ],
+    );
+    assert_eq!(
+        c_refuse, 4,
+        "partial rename --apply must refuse with exit 4: {refuse}"
+    );
+    assert_eq!(refuse["error"]["category"], "refused");
+    assert!(
+        fs::read_to_string(fixture.path().join("src/lib.rs"))
+            .unwrap()
+            .contains("compute_score"),
+        "refused apply must NOT modify disk"
+    );
+
+    // 2b. Partial index with --apply --force overrides safety gate on a separate copy.
+    let force_fixture = init_rust_fixture();
+    let (c_force, forced) = env_partial.run_json(
+        force_fixture.path(),
+        &[
+            "rename",
+            "src/lib.rs::compute_score",
+            "calc_total",
+            "--apply",
+            "--force",
+        ],
+    );
+    assert_eq!(c_force, 0, "forced partial rename should succeed: {forced}");
+    assert_eq!(forced["data"]["applied"], true);
+    assert_eq!(forced["confidence"], "partial");
+    assert!(
+        fs::read_to_string(force_fixture.path().join("src/lib.rs"))
+            .unwrap()
+            .contains("calc_total")
+    );
+
+    // 3. Malicious out-of-workspace WorkspaceEdit refuses with exit code 4 and mutates ZERO files.
+    let outside = tempfile::tempdir().unwrap();
+    let outside_file = outside.path().join("secret.rs");
+    fs::write(&outside_file, "secret\n").unwrap();
+    let env_escape = TestEnv::new(Some((
+        "TEA_LENS_RUST_LSP",
+        mock_lsp_cmd(&format!("--escape-rename={}", outside_file.display())),
+    )));
+    let (c_esc, esc) = env_escape.run_json(
+        fixture.path(),
+        &[
+            "rename",
+            "src/lib.rs::compute_score",
+            "calc_total",
+            "--apply",
+        ],
+    );
+    assert_eq!(
+        c_esc, 4,
+        "out-of-workspace edit must refuse with exit 4: {esc}"
+    );
+    assert_eq!(fs::read_to_string(&outside_file).unwrap(), "secret\n");
+    assert!(
+        fs::read_to_string(fixture.path().join("src/lib.rs"))
+            .unwrap()
+            .contains("compute_score")
+    );
+
+    // 4. Symlink target AND symlinked ancestor directory inside workspace must be refused by rename --apply.
+    #[cfg(unix)]
+    {
+        let link_path = fixture.path().join("src/sym_link.rs");
+        let target_outside = outside.path().join("linked.rs");
+        fs::write(&target_outside, "pub fn use_it() { compute_score(1); }\n").unwrap();
+        std::os::unix::fs::symlink(&target_outside, &link_path).unwrap();
+        let (c_sym, sym_res) = env_exact.run_json(
+            fixture.path(),
+            &[
+                "rename",
+                "src/lib.rs::compute_score",
+                "calc_total",
+                "--apply",
+            ],
+        );
+        assert_eq!(c_sym, 4, "symlink edit must refuse with exit 4: {sym_res}");
+        assert_eq!(
+            fs::read_to_string(&target_outside).unwrap(),
+            "pub fn use_it() { compute_score(1); }\n"
+        );
+        let _ = fs::remove_file(&link_path);
+
+        // Symlinked directory inside workspace (`src/linked_dir/nested.rs`) returned explicitly by LSP.
+        let real_dir = fixture.path().join("src/real_sub");
+        fs::create_dir_all(&real_dir).unwrap();
+        fs::write(
+            real_dir.join("nested.rs"),
+            "pub fn nested() { compute_score(1); }\n",
+        )
+        .unwrap();
+        let link_dir = fixture.path().join("src/linked_dir");
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+        let through_symlink = link_dir.join("nested.rs");
+        let env_dir_sym = TestEnv::new(Some((
+            "TEA_LENS_RUST_LSP",
+            mock_lsp_cmd(&format!("--escape-rename={}", through_symlink.display())),
+        )));
+        let (c_dir_sym, dir_sym_res) = env_dir_sym.run_json(
+            fixture.path(),
+            &[
+                "rename",
+                "src/lib.rs::compute_score",
+                "calc_total",
+                "--apply",
+            ],
+        );
+        assert_eq!(
+            c_dir_sym, 4,
+            "symlinked ancestor directory edit must refuse with exit 4: {dir_sym_res}"
+        );
+        let _ = fs::remove_file(&link_dir);
+        let _ = fs::remove_dir_all(&real_dir);
+    }
+
+    // 4b. Out-of-bounds LSP edit and `documentChanges` resource operation must be rejected cleanly.
+    let env_oob = TestEnv::new(Some(("TEA_LENS_RUST_LSP", mock_lsp_cmd("--oob-rename"))));
+    let (c_oob, oob_res) = env_oob.run_json(
+        fixture.path(),
+        &[
+            "rename",
+            "src/lib.rs::compute_score",
+            "calc_total",
+            "--apply",
+        ],
+    );
+    assert_ne!(c_oob, 0, "out-of-bounds edit must fail: {oob_res}");
+    assert!(
+        fs::read_to_string(fixture.path().join("src/lib.rs"))
+            .unwrap()
+            .contains("compute_score")
+    );
+
+    let env_resop = TestEnv::new(Some((
+        "TEA_LENS_RUST_LSP",
+        mock_lsp_cmd("--resource-op-rename"),
+    )));
+    let (c_resop, resop_res) = env_resop.run_json(
+        fixture.path(),
+        &[
+            "rename",
+            "src/lib.rs::compute_score",
+            "calc_total",
+            "--apply",
+        ],
+    );
+    assert_eq!(
+        c_resop, 4,
+        "documentChanges resource op must refuse with exit 4: {resop_res}"
+    );
+
+    // 5. Exact --apply succeeds with exact UTF-16 emoji preservation!
+    let (c_ok, ok) = env_exact.run_json(
+        fixture.path(),
+        &[
+            "rename",
+            "src/lib.rs::compute_score",
+            "calc_total",
+            "--apply",
+        ],
+    );
+    assert_eq!(c_ok, 0, "exact rename --apply failed: {ok}");
+    assert_eq!(ok["data"]["applied"], true);
+    let updated_caller = fs::read_to_string(fixture.path().join("src/caller.rs")).unwrap();
+    assert_eq!(
+        updated_caller,
+        "use crate::calc_total;\npub fn call_site() -> u32 { let _ = \"中🚀\"; calc_total(20) }\n"
+    );
+}
+
+fn test_worktree_isolation_and_daemon_lifecycle() {
+    let ws_a = init_rust_fixture();
+    let ws_b = init_rust_fixture();
+    fs::write(
+        ws_a.path().join("src/caller.rs"),
+        "pub fn a() { let x = 1; // DIAG:E0001:error only in A\n}\n",
+    )
+    .unwrap();
+    fs::write(ws_b.path().join("src/caller.rs"), "pub fn b() {}\n").unwrap();
+
+    let env = TestEnv::new(Some(("TEA_LENS_RUST_LSP", mock_lsp_cmd("--mode=pull"))));
+    let (ca, ra) = env.run_json(ws_a.path(), &["check", "src/caller.rs", "--delta"]);
+    let (cb, rb) = env.run_json(ws_b.path(), &["check", "src/caller.rs", "--delta"]);
+    assert_eq!(ca, 0);
+    assert_eq!(cb, 0);
+    assert_eq!(ra["data"]["error_count"], 1);
+    assert_eq!(rb["data"]["error_count"], 0);
+
+    let (cs, status) = env.run_json(ws_a.path(), &["daemon", "status"]);
+    assert_eq!(cs, 0);
+    assert_eq!(status["data"]["running"], true);
+    assert_eq!(status["data"]["workers"].as_array().unwrap().len(), 2);
+
+    let (cr, reload) = env.run_json(ws_a.path(), &["daemon", "reload", "--all"]);
+    assert_eq!(cr, 0);
+    assert_eq!(reload["data"]["reloaded_workers"], 2);
+
+    let (cstop, stopped) = env.run_json(ws_a.path(), &["daemon", "stop"]);
+    assert_eq!(cstop, 0);
+    assert_eq!(stopped["data"]["stopped"], true);
+
+    // Immediate post-stop L3 command must autostart cleanly without `ipc_eof`!
+    let (c_after, after) = env.run_json(ws_a.path(), &["inspect", "compute_score"]);
+    assert_eq!(
+        c_after, 0,
+        "immediate post-stop command + bare symbol must succeed: {after}"
+    );
+    assert_eq!(after["data"]["symbol"], "compute_score");
+
+    // Regression test for P1-1: active slow-shutdown LSP worker during `daemon stop` MUST NOT
+    // block an immediate follow-up L3 command from spawning a replacement daemon.
+    let env_slow = TestEnv::new(Some((
+        "TEA_LENS_RUST_LSP",
+        mock_lsp_cmd("--mode=pull --slow-shutdown-ms=600"),
+    )));
+    let (c_warm, _) = env_slow.run_json(ws_a.path(), &["inspect", "src/lib.rs::compute_score"]);
+    assert_eq!(c_warm, 0);
+    let (c_stop_slow, _) = env_slow.run_json(ws_a.path(), &["daemon", "stop"]);
+    assert_eq!(c_stop_slow, 0);
+    let (c_immed, immed) =
+        env_slow.run_json(ws_a.path(), &["inspect", "src/lib.rs::compute_score"]);
+    assert_eq!(
+        c_immed, 0,
+        "immediate post-stop command while old LSP shuts down must succeed: {immed}"
+    );
+}
+
+fn test_workspace_compiler_check() {
+    let fixture = init_rust_fixture();
+    let env = TestEnv::new(None);
+
+    let (c1, r1) = env.run_json(fixture.path(), &["check", "--workspace", "--fail-on-error"]);
+    assert_eq!(c1, 0, "expected valid workspace check to pass: {r1}");
+    assert_eq!(r1["data"]["mode"], "workspace");
+    assert_eq!(r1["data"]["compiler_sections"][0]["ok"], true);
+
+    // Introduce a real Rust compiler type error.
+    fs::write(
+        fixture.path().join("src/caller.rs"),
+        "pub fn broken() -> u32 { \"not a u32\" }\n",
+    )
+    .unwrap();
+    let (c2, r2) = env.run_json(fixture.path(), &["check", "--workspace", "--fail-on-error"]);
+    assert_eq!(c2, 2, "expected failing workspace check to exit 2: {r2}");
+    assert_eq!(r2["data"]["compiler_sections"][0]["ok"], false);
+    assert!(r2["data"]["error_count"].as_u64().unwrap() >= 1);
+}
+
+fn test_dependents_disambiguation_and_textual_fallback() {
+    let fixture = init_rust_fixture();
+    fs::write(
+        fixture.path().join("src/dup.rs"),
+        "pub struct A;\nimpl A { pub fn handle(&self) {} }\npub struct B;\nimpl B { pub fn handle(&self) {} }\n",
+    )
+    .unwrap();
+
+    // 1. Ambiguous symbol returns exit code 1 with structured candidates list.
+    let env = TestEnv::new(Some(("TEA_LENS_RUST_LSP", mock_lsp_cmd("--mode=pull"))));
+    let (c_amb, amb) = env.run_json(fixture.path(), &["inspect", "src/dup.rs::handle"]);
+    assert_eq!(c_amb, 1, "ambiguous symbol must exit 1: {amb}");
+    assert_eq!(amb["error"]["category"], "ambiguous_symbol");
+    assert_eq!(amb["error"]["candidates"].as_array().unwrap().len(), 2);
+
+    // Disambiguated with container succeeds.
+    let (c_ok, ok) = env.run_json(fixture.path(), &["inspect", "src/dup.rs::B.handle"]);
+    assert_eq!(c_ok, 0, "container-qualified symbol must succeed: {ok}");
+    assert_eq!(ok["data"]["resolved_at"]["line"], 4);
+
+    // 2. `--dependents` pulls in local importers via L1 import graph.
+    fs::write(
+        fixture.path().join("src/caller.rs"),
+        "use crate::impl_worker;\npub fn call_site() { let _ = impl_worker::run_impl(); // DIAG:E0002:dep err\n}\n",
+    )
+    .unwrap();
+    let (c_dep, dep) = env.run_json(
+        fixture.path(),
+        &["check", "src/impl_worker.rs", "--dependents", "--delta"],
+    );
+    assert_eq!(c_dep, 0, "check --dependents failed: {dep}");
+    let checked = dep["data"]["checked_files"].as_array().unwrap();
+    assert!(
+        checked.iter().any(|f| f.as_str() == Some("src/caller.rs")),
+        "expected src/caller.rs in checked_files: {checked:?}"
+    );
+    assert_eq!(dep["data"]["error_count"], 1);
+
+    // 3. Trait method addressing (`file::Trait.method`) and Clap `--json` usage exit code 1.
+    fs::write(
+        fixture.path().join("src/traits.rs"),
+        "pub trait Greeter {\n    fn say_hi(&self) -> u32;\n}\n",
+    )
+    .unwrap();
+    let (c_trait, tr) = env.run_json(
+        fixture.path(),
+        &["inspect", "src/traits.rs::Greeter.say_hi"],
+    );
+    assert_eq!(c_trait, 0, "trait method target must resolve: {tr}");
+    assert_eq!(tr["data"]["resolved_at"]["line"], 2);
+
+    let (c_bad_flag, bad_flag) = env.run_json(fixture.path(), &["--unknown-flag-xyz"]);
+    assert_eq!(c_bad_flag, 1, "Clap usage error must exit 1: {bad_flag}");
+    assert_eq!(bad_flag["error"]["category"], "usage");
+
+    // 4. Graceful textual fallback when no LSP is available AND `--fail-on-error` exits 2 on missing backend.
+    let ts_dir = tempfile::tempdir().unwrap();
+    fs::write(ts_dir.path().join("package.json"), "{\"name\":\"demo\"}\n").unwrap();
+    fs::write(
+        ts_dir.path().join("app.ts"),
+        "export function greetUser(name: string): string { return name; }\nconst x = greetUser('tea');\n",
+    )
+    .unwrap();
+    let env_no_lsp = TestEnv::new(Some((
+        "TEA_LENS_TS_LSP",
+        "/nonexistent/tea-lens-missing-lsp".into(),
+    )));
+    let (c_fb, fb) = env_no_lsp.run_json(ts_dir.path(), &["impact", "app.ts::greetUser"]);
+    assert_eq!(c_fb, 0, "textual fallback must still succeed: {fb}");
+    assert_eq!(fb["confidence"], "textual");
+
+    let (c_chk_miss, chk_miss) =
+        env_no_lsp.run_json(ts_dir.path(), &["check", "app.ts", "--fail-on-error"]);
+    assert_eq!(
+        c_chk_miss, 2,
+        "check --fail-on-error must exit 2 when LSP backend is missing: {chk_miss}"
+    );
+}
+
+fn test_live_rust_analyzer_smoke() {
+    let has_ra = Command::new("rust-analyzer")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !has_ra {
+        println!("  [SKIP] live rust-analyzer test (rust-analyzer not found on PATH)");
+        return;
+    }
+
+    let fixture = init_rust_fixture();
+    let env = TestEnv::new(None);
+
+    let (cw, _) = env.run_json(fixture.path(), &["daemon", "warm", "--language", "rust"]);
+    assert_eq!(cw, 0);
+
+    // Poll until rust-analyzer finishes indexing the tiny crate (up to 15s).
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut inspect = Value::Null;
+    while Instant::now() < deadline {
+        let (ci, val) = env.run_json(fixture.path(), &["inspect", "src/lib.rs::compute_score"]);
+        assert_eq!(ci, 0);
+        inspect = val;
+        if inspect["confidence"] == "exact" && inspect["data"]["signature"].is_string() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    assert_eq!(inspect["backend"], "rust-analyzer");
+    assert!(
+        inspect["data"]["signature"]
+            .as_str()
+            .unwrap_or("")
+            .contains("compute_score"),
+        "live rust-analyzer hover missing signature: {inspect}"
+    );
+
+    let (cimp, impact) = env.run_json(fixture.path(), &["impact", "src/lib.rs::compute_score"]);
+    assert_eq!(cimp, 0);
+    assert_eq!(impact["backend"], "rust-analyzer");
+    assert!(
+        impact["data"]["total_hits"].as_u64().unwrap() >= 2,
+        "expected real cross-file refs: {impact}"
+    );
+
+    let (cren, ren) = env.run_json(
+        fixture.path(),
+        &["rename", "src/lib.rs::compute_score", "calc_value"],
+    );
+    assert_eq!(cren, 0);
+    assert_eq!(ren["data"]["applied"], false);
+    assert!(
+        ren["data"]["total_edits"].as_u64().unwrap() >= 3,
+        "expected real rename edits: {ren}"
+    );
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--mock-lsp") {
+        common::mock_lsp::run_mock_lsp(&args[1..]);
+        return;
+    }
+
+    let filter = args.get(1).map(String::as_str);
+    let tests: &[(&str, fn())] = &[
+        (
+            "outline_and_doctor_no_daemon_spawn",
+            test_outline_and_doctor_no_daemon_spawn,
+        ),
+        (
+            "inspect_and_impact_completeness_and_retry",
+            test_inspect_and_impact_completeness_and_retry,
+        ),
+        (
+            "check_delta_line_shift_pull_and_deferred_push",
+            test_check_delta_line_shift_pull_and_deferred_push,
+        ),
+        (
+            "rename_dry_run_safety_gates_utf16_and_confinement",
+            test_rename_dry_run_safety_gates_utf16_and_confinement,
+        ),
+        (
+            "worktree_isolation_and_daemon_lifecycle",
+            test_worktree_isolation_and_daemon_lifecycle,
+        ),
+        (
+            "dependents_disambiguation_and_textual_fallback",
+            test_dependents_disambiguation_and_textual_fallback,
+        ),
+        ("workspace_compiler_check", test_workspace_compiler_check),
+        ("live_rust_analyzer_smoke", test_live_rust_analyzer_smoke),
+    ];
+
+    let mut passed = 0usize;
+    for (name, func) in tests {
+        if let Some(f) = filter
+            && !name.contains(f)
+        {
+            continue;
+        }
+        let t0 = Instant::now();
+        func();
+        println!(
+            "test integration::{name} ... ok ({}ms)",
+            t0.elapsed().as_millis()
+        );
+        passed += 1;
+    }
+    println!("\nintegration suite passed: {passed} test(s)");
+}

@@ -1,0 +1,48 @@
+[package]
+name = "tea-lens"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "Agent-native code intelligence CLI and detached semantic daemon: symbol-first navigation, delta diagnostics, and explicit completeness."
+license = "Apache-2.0"
+repository = "https://github.com/futuretea/tea-lens"
+homepage = "https://github.com/futuretea/tea-lens"
+readme = "README.md"
+keywords = ["lsp", "agent", "code-intelligence", "tree-sitter", "cli"]
+categories = ["command-line-utilities", "development-tools"]
+
+[[bin]]
+name = "tea-lens"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.6", features = ["derive", "env"] }
+directories = "6"
+globset = "0.4"
+hex = "0.4"
+ignore = "0.4"
+interprocess = { version = "2.4", features = ["tokio"] }
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tree-sitter = "0.25"
+tree-sitter-go = "0.25"
+tree-sitter-javascript = "0.25"
+tree-sitter-rust = "0.24"
+tree-sitter-typescript = "0.23"
+url = "2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
+harness = false
+
+[profile.release]
+lto = "thin"
+strip = "symbols"

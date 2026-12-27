@@ -1,1 +1,81 @@
-# tea-lens
+# `@futuretea/tea-lens`
+
+Agent-native code intelligence CLI and detached semantic daemon — built for AI coding agents and developers.
+
+Unlike raw LSP wrappers that force agents to count 0-indexed UTF-16 columns, drown in ungrouped reference dumps, or silently miss callers during partial indexing, `tea-lens` provides **5 intent-level primitives** over a hybrid **L1 (`tree-sitter`) + L3 (persistent LSP daemon)** architecture:
+
+1. **Symbol-first addressing**: `pkg/provider.ts::MagpieProvider.refreshModels` or `pkg/lib.rs:42::compute#2` — zero manual UTF-16 column math.
+2. **Disk-First daemon**: automatically synchronizes external disk edits (`git`/editor/agent) via `mtime + size + sha256`, reloads cleanly on manifest/bulk changes, and stays warm across CLI invocations.
+3. **Drift-resistant delta diagnostics**: `check --delta` tracks diagnostics by `(file, severity, code, normalized_message, L1_enclosing_symbol, source_line)` so inserting lines above an existing error never creates noisy false positives.
+4. **Explicit completeness contract**: every response declares `confidence: "exact" | "partial" | "warming" | "textual"` and cross-checks LSP references/renames against a `.gitignore`-aware whole-word textual scan.
+5. **Safe-by-default semantic rename**: dry-run preview by default; `--apply` refuses non-`exact` confidence (unless `--force`), enforces strict workspace confinement + symlink refusal, and writes atomically with full rollback.
+
+## Installation / Build
+
+Requires Rust 1.89+ (`edition = "2024"`):
+
+```bash
+cargo build --release
+# Binary: target/release/tea-lens
+```
+
+Optional L3 semantic backends (auto-detected; `tea-lens` falls back gracefully to L1 `tree-sitter` / textual search when absent):
+
+| Language | Preferred L3 LSP Backend | Install |
+|---|---|---|
+| Go | `gopls` | `go install golang.org/x/tools/gopls@latest` |
+| TypeScript / JS | `tsgo --lsp` (fallback: `typescript-language-server`) | `npm i -g @typescript/native-preview` or `npm i -g typescript-language-server typescript` |
+| Rust | `rust-analyzer` | `rustup component add rust-analyzer` |
+
+## Quick Start
+
+```bash
+# 1. Inspect workspace languages, L1 readiness, L3 backends, and daemon state
+tea-lens doctor
+
+# 2. Fast L1 AST outline (0ms, never starts daemon)
+tea-lens outline src/ --exported
+
+# 3. Single-shot symbol inspection (definition + inferred signature + docs + snippet + impls + ref count)
+tea-lens inspect src/lib.rs::compute_score
+
+# 4. Grouped blast-radius analysis (implementations / callers / tests + completeness cross-check)
+tea-lens impact src/lib.rs::compute_score
+
+# 5. Incremental delta diagnostics after editing a file (with optional L1 dependent files)
+tea-lens check src/lib.rs --delta --dependents --fail-on-error
+
+# 6. Full workspace native compiler check (go build / tsc --noEmit / cargo check)
+tea-lens check --workspace --fail-on-error
+
+# 7. Semantic rename (dry-run preview by default; add --apply to write atomically)
+tea-lens rename src/lib.rs::compute_score calc_score
+tea-lens rename src/lib.rs::compute_score calc_score --apply
+```
+
+All commands support `--json` (pure JSON on stdout, structured error JSON on stderr) and `-C, --root <DIR>` to target another workspace directory.
+
+## Daemon Management
+
+The detached daemon starts lazily on the first L3 command (`inspect`, `impact`, `check`, `rename`), isolates workers per `(canonical_worktree_root, language)` with LRU eviction and idle TTL, and stops automatically after extended inactivity.
+
+```bash
+tea-lens daemon status
+tea-lens daemon warm [--language go|ts|rust]
+tea-lens daemon reload [--all] [--language go|ts|rust]
+tea-lens daemon logs [--lines 80]
+tea-lens daemon stop
+```
+
+## Configuration & Environment Overrides
+
+- `TEA_LENS_HOME`: Override daemon state directory (socket, PID, logs, `config.json`). Defaults to the platform runtime/cache directory with `0700` permissions.
+- `TEA_LENS_GO_LSP`, `TEA_LENS_TS_LSP`, `TEA_LENS_RUST_LSP`: Override LSP command + args for a language (e.g. `TEA_LENS_TS_LSP="tsgo --lsp --stdio"`).
+- `TEA_LENS_ALLOW_WORKSPACE_BINS=1`: Opt in to searching workspace-local `node_modules/.bin` after `PATH` (disabled by default so read-only queries in untrusted repositories never execute repo-supplied binaries).
+- `$TEA_LENS_HOME/config.json`: Optional JSON configuration for `idle_ttl_secs`, `max_workers`, `allow_workspace_bins`, and per-language `servers` overrides.
+
+See [docs/protocol.md](docs/protocol.md) for the full JSON response envelope, exit codes, symbol addressing grammar, and A/B agent evaluation protocol.
+
+## License
+
+Apache-2.0
