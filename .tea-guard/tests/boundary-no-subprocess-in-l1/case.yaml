@@ -1,0 +1,5 @@
+rule: pattern/boundary/no-subprocess-in-l1
+fail_expect:
+  - file: src/syntax/bad.rs
+    line: 2
+    severity: error

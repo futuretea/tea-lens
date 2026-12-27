@@ -1,0 +1,5 @@
+rule: pattern/private-state-dirs
+fail_expect:
+  - file: src/bad.rs
+    line: 2
+    severity: error

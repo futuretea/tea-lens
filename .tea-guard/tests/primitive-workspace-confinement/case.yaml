@@ -1,0 +1,5 @@
+rule: pattern/workspace-confinement
+fail_expect:
+  - file: src/bad.rs
+    line: 2
+    severity: error

@@ -1,0 +1,61 @@
+# Architecture & Primitive Contract
+
+This file defines the current normative architecture boundaries, single-entry security/safety primitives, and system invariants of `@futuretea/tea-lens`. Update it in the same change whenever module boundaries, primitives, or invariants change.
+
+## Module Boundaries & Dependency Direction
+
+`tea-lens` enforces a strict 6-layer unidirectional architecture (mechanically verified by `tea-guard.yaml` `graph.layer_stacks: core-architecture`, file-level `graph.no_cycles: src-no-cycles`, and `graph.forbid_imports: l1-pure-offline`). Upward imports and file-level cycles are forbidden.
+
+```mermaid
+flowchart TD
+    server["server (src/daemon/server.rs)<br/>IPC listener, daemon lifecycle, request dispatch"]
+    commands["commands (src/commands/**)<br/>5 intent primitives (outline/inspect/impact/check/rename), doctor, daemon CLI"]
+    runtime["runtime (src/daemon/ipc.rs, pool.rs, sync.rs, diagnostics.rs, ledger.rs)<br/>IPC client/autostart, worker pool, Disk-First sync, Pull/Push convergence, delta ledger"]
+    lsp["lsp (src/lsp/**)<br/>Content-Length framing, async LspClient, message dispatch, backend resolution"]
+    analysis["analysis (src/syntax/**, src/completeness.rs)<br/>Pure offline L1 tree-sitter AST, SymbolQuery resolution, whole-word completeness"]
+    foundation["foundation (src/protocol.rs, error.rs, workspace.rs, cli.rs, sys_unix.rs)<br/>JSON envelope, exit codes, sanitization, confinement, UTF-16 math, audited Unix FFI"]
+
+    server --> commands
+    server --> runtime
+    server --> lsp
+    server --> foundation
+    commands --> runtime
+    commands --> lsp
+    commands --> analysis
+    commands --> foundation
+    runtime --> lsp
+    runtime --> analysis
+    runtime --> foundation
+    lsp --> foundation
+    analysis --> foundation
+```
+
+- Entrypoints `src/main.rs` and `src/lib.rs` wire top-level CLI/daemon entrypoints only and contain no domain logic.
+- `analysis` (`src/syntax/**`, `src/completeness.rs`) stays 100% pure offline: it never imports `lsp`, `daemon`, or `commands` (`graph.forbid_imports: l1-pure-offline`) and never spawns subprocesses (`pattern: boundary/no-subprocess-in-l1`).
+- `src/lsp/dispatch.rs` owns shared LSP RPC state (`SharedState`, `PublishedDiagnostics`, `ServerCapabilitiesSummary`, `LspRpcError`) so `src/lsp/client.rs` and `src/lsp/dispatch.rs` remain strictly acyclic.
+
+## Existing Primitives & Single Gates
+
+All production code under `src/` must route through these single-entry primitives rather than calling underlying OS, filesystem, IPC, or subprocess APIs directly.
+
+| Primitive | Single Entry Path | Invariant Enforced | Forbidden Bypass / Automated Guard |
+| --- | --- | --- | --- |
+| `private-state-dirs` | `src/lsp/backends.rs` (`ensure_secure_state_dir`) | Creates state and Unix fallback socket dirs with `0o700`, refuses symlinks and non-directories, verifies owner `geteuid()`, and tightens permissive modes before use. | Direct `create_dir_all` anywhere under `src/**` outside `src/lsp/backends.rs` (`tea-guard.yaml`: `primitives: private-state-dirs`). |
+| `workspace-confinement` | `src/workspace.rs` (`resolve_in_workspace`, `canonicalize_existing_path`, `read_source_bounded`) | Confines every target/LSP path strictly inside canonical workspace root, caps source reads at 4 MiB, and when `refuse_symlinks = true`, walks every component inside workspace (including OS symlink aliases like `/var` → `/private/var`) to block leaf symlinks, symlinked ancestor dirs, and `..` traversal. | Direct `canonicalize(` anywhere under `src/**` outside `src/workspace.rs` (`tea-guard.yaml`: `primitives: workspace-confinement`). |
+| `strict-utf16-offsets` | `src/workspace.rs` (`lsp_pos_to_byte_offset_checked`, `utf8_byte_to_utf16_col`) | Validates line bounds, UTF-16 EOL bounds, and surrogate-pair boundaries so out-of-range LSP edit positions fail cleanly instead of clamping to EOF/EOL and corrupting files. | Using unchecked `lsp_pos_to_byte_offset` for mutating edits (`rename_apply.rs` must call `lsp_pos_to_byte_offset_checked`). |
+| `atomic-rename-writes` | `src/commands/rename_apply.rs` (`parse_workspace_edit`, `apply_edits_in_memory`, `commit_writes_atomically`) | Rejects `documentChanges` file resource ops and unrecognized entries, verifies `textDocument.version`, enforces pre-commit SHA-256 staleness checks, creates `0o600` temp files in the target directory, verifies non-symlink immediately before `fs::rename`, and rolls back all prior files on error. | Direct `fs::rename(` anywhere under `src/**` outside `src/commands/rename_apply.rs` (`tea-guard.yaml`: `primitives: atomic-rename-writes`). |
+| `ipc-socket-entry` | `src/daemon/ipc.rs` (`verify_socket_endpoint_security`, `send_ipc_request`, `request_with_autostart`), `src/daemon/server.rs` (`acquire_daemon_lock`, `secure_bound_socket`) | UID-scoped `/tmp` fallbacks, `umask(0o077)`, `0o600` + UID + socket-type + non-symlink verification before connect/unlink, exclusive OS `File::try_lock()` on `daemon.lock`, and 32 MiB IPC line cap. | Importing `interprocess` outside `src/daemon/ipc.rs` and `src/daemon/server.rs` (`tea-guard.yaml`: `primitives: ipc-socket-entry`). |
+| `audited-unix-ffi` | `src/sys_unix.rs` (`current_euid`, `restrict_process_umask`, `configure_detached_session`) | Single audited Unix FFI boundary with portable `PosixModeT` (`u16` on macOS/BSD, `u32` on Linux). Zero `unsafe` anywhere else in `src/`. | Any `unsafe` syntax in `src/**` outside `src/sys_unix.rs` (`tea-guard.yaml`: `pattern: safety/no-unsafe`). |
+| `lsp-stdio-framing` | `src/lsp/transport.rs` (`read_lsp_message`, `write_lsp_message`), `src/lsp/client.rs` (`LspClient`) | Enforces 8 KiB header-line cap and 32 MiB payload cap, routes all stdin writes (including server-request replies) through a non-blocking `mpsc` writer task to prevent bidirectional pipe deadlocks, drains stderr lossily as raw bytes, cancels timed-out requests via `$/cancelRequest`, and retries `ContentModified (-32801)` with bounded backoff. | Inline stdin writes from the stdout demux loop or unframed writes to child LSP stdio. |
+| `trusted-backend-resolution` | `src/lsp/backends.rs` (`resolve_backend`, `detect_compiler_binary`) | Searches `PATH` and trusted home toolchains first, probes auto-detected `rustup`/`asdf`/`mise` shims before claiming readiness, treats explicit `TEA_LENS_*_LSP` / `config.json` overrides as authoritative (no silent fallback), and keeps workspace `node_modules/.bin` disabled unless explicitly opted in (`TEA_LENS_ALLOW_WORKSPACE_BINS=1` or `allow_workspace_bins: true`). | Preferring untrusted workspace `node_modules/.bin` by default or invoking shell wrappers (`tea-guard.yaml`: `pattern: safety/no-shell-exec`). |
+| `terminal-sanitization` | `src/error.rs` (`sanitize_inline`, `sanitize_line_preserve_indent`) | Strips ANSI CSI/OSC escapes, C0/C1 controls, and Unicode BiDi overrides from untrusted code snippets, diagnostics, daemon logs, and human CLI error output. | Printing unsanitized repository code, LSP diagnostics, or daemon log lines to human output. |
+
+## Key System Invariants
+
+- **Zero-daemon L1 fast path**: `tea-lens outline` and `tea-lens check --workspace` never spawn the detached daemon; `tea-lens doctor` probes daemon status read-only without starting it.
+- **Explicit completeness & truthfulness**: Every response carries `confidence: exact | partial | warming | textual`. `impact` and `rename` cross-check LSP hits against a Unicode whole-word `.gitignore`-aware scan (counting multiple occurrences per line) and downgrade to `partial` whenever uncovered occurrences exist, the scan hits timeout/match cap, or an L3 sub-request fails.
+- **Safe-by-default semantic rename**: `rename` defaults to dry-run preview (`applied: false`). `--apply` refuses unless `confidence == exact` (or explicit `--force`), never falls back to blind textual rename when no L3 LSP is installed, and syncs mutated files back to the worker after commit.
+- **Disk-First sync & drift-resistant delta ledger**: `DiskSyncState` tracks `(version, size, mtime_ns, dev, ino, sha256, synced_diag_seq)`, always hashes explicit targets and files within the 2s racy-mtime window, discovers git changes asynchronously via `git status --porcelain=v1 -z`, and only reloads on bulk-change *deltas* (`> 50`). `DiagnosticsLedger` fingerprints diagnostics by `(rel_path, severity, code, normalized_message, L1_enclosing_symbol, trimmed_source_line)` so shifting lines above an error causes zero false delta churn.
+- **Non-blocking deferred diagnostics**: When Pull or Push diagnostics exceed `--wait-ms`, `check` returns immediately with `deferred: true` and `confidence: warming` without advancing `DiagnosticsLedger`, and Push cached fast-paths require `is_fresh_publish` against `expected_version`/`synced_diag_seq`.
+- **Single-owner daemon teardown ordering**: On `daemon stop` or signal shutdown, `run_daemon_server` drops `listener`, unlinks `daemon.sock`, removes `daemon.pid`, and drops `daemon.lock` *before* awaiting slow `pool.stop_all().await`, allowing immediate replacement daemon startup.
+- **Pure JSON stdout / structured stderr**: With `--json`, stdout emits only the `ResponseEnvelope<T>` JSON object; errors (including Clap usage errors, exit `1`) emit `JsonErrorEnvelope` exclusively to stderr. Under `check --fail-on-error`, missing required LSP/compiler backends exit `2` alongside real error diagnostics.

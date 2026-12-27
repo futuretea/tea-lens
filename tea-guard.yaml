@@ -1,0 +1,137 @@
+version: 1
+extends_defaults: true
+
+exclude:
+  - ".tea-guard/tests/**"
+
+governance:
+  on_empty_rule: error
+  on_stale_ignore: error
+  on_stale_override: error
+
+size:
+  exclude_tests: true
+
+docs:
+  paths:
+    - "README.md"
+    - "CONTRACT.md"
+    - "REVIEW.md"
+    - "AGENTS.md"
+    - "docs/**/*.md"
+
+structure:
+  paths: ["src/**"]
+  forbid_dir_names: ["utils", "common", "misc", "helpers", "shared"]
+  max_files_per_dir: 15
+  max_depth: 4
+
+graph:
+  no_cycles:
+    - name: src-no-cycles
+      paths: ["src/**"]
+      granularity: file
+  layer_stacks:
+    - name: core-architecture
+      scope: "src/**"
+      exclude:
+        - "src/main.rs"
+        - "src/lib.rs"
+      layers:
+        - name: foundation
+          paths:
+            - "src/protocol.rs"
+            - "src/error.rs"
+            - "src/workspace.rs"
+            - "src/cli.rs"
+            - "src/sys_unix.rs"
+        - name: analysis
+          paths:
+            - "src/completeness.rs"
+            - "src/syntax/**"
+        - name: lsp
+          paths:
+            - "src/lsp/**"
+        - name: runtime
+          paths:
+            - "src/daemon/ipc.rs"
+            - "src/daemon/ledger.rs"
+            - "src/daemon/sync.rs"
+            - "src/daemon/diagnostics.rs"
+            - "src/daemon/pool.rs"
+            - "src/daemon/mod.rs"
+        - name: commands
+          paths:
+            - "src/commands/**"
+        - name: server
+          paths:
+            - "src/daemon/server.rs"
+  forbid_imports:
+    - name: l1-pure-offline
+      from:
+        - "src/syntax/**"
+        - "src/completeness.rs"
+      to:
+        - "src/lsp/**"
+        - "src/daemon/**"
+        - "src/commands/**"
+      why: "L1 tree-sitter syntax and completeness modules must remain pure offline with zero LSP or daemon dependencies."
+      hint: "Keep L1 analysis depending only on foundation modules (`protocol`, `error`, `workspace`)."
+
+primitives:
+  - name: private-state-dirs
+    entry: "src/lsp/backends.rs"
+    scope: ["src/**"]
+    forbid_pattern: '\bcreate_dir_all\s*\('
+    message: "Direct create_dir_all is forbidden outside src/lsp/backends.rs"
+    why: "State and fallback socket directories must be created via ensure_secure_state_dir to guarantee Unix 0o700, owner UID, and anti-symlink checks."
+    hint: "Route directory creation through crate::lsp::backends::ensure_secure_state_dir."
+  - name: workspace-confinement
+    entry: "src/workspace.rs"
+    scope: ["src/**"]
+    forbid_pattern: '\bcanonicalize\s*\('
+    message: "Direct canonicalize is forbidden outside src/workspace.rs"
+    why: "Path canonicalization must go through src/workspace.rs so workspace confinement and ancestor symlink checks stay centralized."
+    hint: "Use crate::workspace::{resolve_workspace_root, resolve_in_workspace, canonicalize_existing_path}."
+  - name: atomic-rename-writes
+    entry: "src/commands/rename_apply.rs"
+    scope: ["src/**"]
+    forbid_pattern: '\bfs::rename\s*\('
+    message: "Direct fs::rename is forbidden outside src/commands/rename_apply.rs"
+    why: "Workspace file mutations must route through commit_writes_atomically for SHA-256 staleness checks, symlink refusal, and rollback."
+    hint: "Route atomic workspace file writes through src/commands/rename_apply.rs."
+  - name: ipc-socket-entry
+    entry: "src/daemon/ipc.rs"
+    scope: ["src/**"]
+    exclude: ["src/daemon/server.rs"]
+    forbid_imports:
+      - "interprocess"
+    why: "Local socket IPC must stay confined to src/daemon/ipc.rs and src/daemon/server.rs to preserve 0600/UID/symlink security gates."
+    hint: "Use DaemonRequest helpers in crate::daemon::ipc instead of importing interprocess directly."
+
+pattern:
+  rules:
+    - id: safety/no-unsafe
+      paths: ["src/**"]
+      exclude: ["src/sys_unix.rs"]
+      regex: '\bunsafe\s*(\{|fn\b|impl\b|trait\b|extern\b|\()'
+      mask_comments_and_strings: true
+      message: "unsafe blocks are forbidden in src/ outside audited src/sys_unix.rs"
+      why: "All Unix POSIX FFI calls (geteuid, umask, setsid) are centralized and audited in src/sys_unix.rs."
+      hint: "Use safe standard library APIs or add an audited wrapper in src/sys_unix.rs."
+    - id: boundary/no-subprocess-in-l1
+      paths:
+        - "src/syntax/**"
+        - "src/completeness.rs"
+      regex: '(?:std::process::Command|tokio::process::Command|Command::new)\b'
+      mask_comments_and_strings: true
+      message: "L1 syntax and completeness modules must not spawn subprocesses"
+      why: "L1 outline, symbol addressing, and completeness scanning must remain pure in-process and zero-latency."
+      hint: "Keep subprocess execution in src/lsp/, src/daemon/, or src/commands/check_workspace.rs."
+    - id: safety/no-shell-exec
+      paths: ["src/**"]
+      regex: 'Command::new\s*\(\s*"(?:sh|bash|zsh|cmd|powershell)"\s*\)'
+      mask_comments_and_strings: false
+      message: "Spawning shell interpreters via Command::new is forbidden"
+      why: "Direct argv spawning avoids shell-injection and quoting bugs across platforms."
+      hint: "Pass the resolved binary path and explicit argument slice directly to Command::new."

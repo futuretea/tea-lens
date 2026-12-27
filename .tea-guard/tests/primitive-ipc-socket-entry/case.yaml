@@ -1,0 +1,4 @@
+rule: graph/forbid/ipc-socket-entry
+fail_expect:
+  - file: src/bad.rs
+    severity: error

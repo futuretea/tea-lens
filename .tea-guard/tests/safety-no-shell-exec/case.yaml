@@ -1,0 +1,5 @@
+rule: pattern/safety/no-shell-exec
+fail_expect:
+  - file: src/bad.rs
+    line: 2
+    severity: error

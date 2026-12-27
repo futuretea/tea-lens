@@ -1,0 +1,5 @@
+rule: pattern/atomic-rename-writes
+fail_expect:
+  - file: src/bad.rs
+    line: 2
+    severity: error
