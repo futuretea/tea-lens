@@ -510,13 +510,41 @@ fn collect_source_files(dir: &PathBuf, out: &mut HashMap<PathBuf, String>) {
         };
         if meta.file_type().is_dir() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if !matches!(name.as_str(), ".git" | "target" | "node_modules") {
+            if !matches!(
+                name.as_str(),
+                ".git"
+                    | "target"
+                    | "node_modules"
+                    | ".venv"
+                    | "venv"
+                    | "__pycache__"
+                    | ".gradle"
+                    | ".mvn"
+                    | "cmake-build-debug"
+                    | "cmake-build-release"
+            ) {
                 collect_source_files(&p, out);
             }
         } else if meta.file_type().is_file() || meta.file_type().is_symlink() {
             let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
-            if matches!(ext, "rs" | "ts" | "tsx" | "js" | "go")
-                && let Ok(content) = std::fs::read_to_string(&p)
+            if matches!(
+                ext,
+                "rs" | "ts"
+                    | "tsx"
+                    | "js"
+                    | "go"
+                    | "py"
+                    | "pyi"
+                    | "java"
+                    | "c"
+                    | "h"
+                    | "cc"
+                    | "cpp"
+                    | "cxx"
+                    | "hpp"
+                    | "hh"
+                    | "hxx"
+            ) && let Ok(content) = std::fs::read_to_string(&p)
             {
                 out.insert(p, content);
             }

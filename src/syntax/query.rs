@@ -8,8 +8,8 @@ use crate::error::{AppError, sanitize_inline};
 use crate::protocol::{Language, SymbolCandidate};
 use crate::syntax::{ParsedFileInfo, ParsedSymbol, analyze_file, enclosing_symbol_at_line};
 use crate::workspace::{
-    detect_file_language, line_text_1based, read_source_bounded, relative_display,
-    resolve_in_workspace, utf8_byte_to_utf16_col,
+    detect_file_language, is_ignored_crawl_dir, line_text_1based, read_source_bounded,
+    relative_display, resolve_in_workspace, utf8_byte_to_utf16_col,
 };
 
 const BARE_SYMBOL_MAX_FILES: usize = 500;
@@ -156,7 +156,7 @@ pub fn resolve_symbol_target(
     let lang = detect_file_language(&abs_path).ok_or_else(|| {
         AppError::usage(
             format!(
-                "Unsupported language for file `{rel_path}` (supported: Go, TypeScript/JS, Rust)."
+                "Unsupported language for file `{rel_path}` (supported: Go, TypeScript/JS, Rust, Python, Java, C/C++)."
             ),
             None,
         )
@@ -281,10 +281,7 @@ fn collect_workspace_source_files(workspace_root: &Path) -> Vec<PathBuf> {
         .git_exclude(true)
         .filter_entry(|e| {
             let name = e.file_name().to_string_lossy();
-            !matches!(
-                name.as_ref(),
-                "node_modules" | "target" | "vendor" | "dist" | ".git"
-            )
+            !is_ignored_crawl_dir(&name)
         })
         .build();
     for entry in walker.flatten() {

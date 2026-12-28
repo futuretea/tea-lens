@@ -1,4 +1,7 @@
+pub mod c_cpp;
 pub mod go;
+pub mod java;
+pub mod python;
 pub mod query;
 pub mod rust;
 pub mod typescript;
@@ -47,6 +50,10 @@ pub fn ts_language_for(lang: Language, path: &Path) -> tree_sitter::Language {
             }
         }
         Language::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
+        Language::Python => tree_sitter_python::LANGUAGE.into(),
+        Language::Java => tree_sitter_java::LANGUAGE.into(),
+        Language::C => tree_sitter_c::LANGUAGE.into(),
+        Language::Cpp => tree_sitter_cpp::LANGUAGE.into(),
     }
 }
 
@@ -77,6 +84,9 @@ pub fn analyze_file(
         Language::Go => go::extract(root, content),
         Language::TypeScript | Language::JavaScript => typescript::extract(root, content),
         Language::Rust => rust::extract(root, content),
+        Language::Python => python::extract(root, content),
+        Language::Java => java::extract(root, content),
+        Language::C | Language::Cpp => c_cpp::extract(root, content),
     };
     Ok(ParsedFileInfo {
         language: lang,
@@ -102,12 +112,8 @@ pub(crate) fn node_text<'a>(node: Node<'_>, src: &'a str) -> &'a str {
     src.get(node.byte_range()).unwrap_or("")
 }
 
-pub(crate) fn compact_signature(node: Node<'_>, src: &str) -> String {
-    let raw = node_text(node, src);
-    let head = raw
-        .split('{')
-        .next()
-        .unwrap_or(raw)
+pub(crate) fn format_compact_signature(raw_head: &str) -> String {
+    let head = raw_head
         .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
@@ -123,6 +129,12 @@ pub(crate) fn compact_signature(node: Node<'_>, src: &str) -> String {
     } else {
         clean
     }
+}
+
+pub(crate) fn compact_signature(node: Node<'_>, src: &str) -> String {
+    let raw = node_text(node, src);
+    let head = raw.split('{').next().unwrap_or(raw);
+    format_compact_signature(head)
 }
 
 pub(crate) fn leading_doc_line(node: Node<'_>, src: &str) -> Option<String> {
@@ -150,6 +162,7 @@ pub(crate) fn leading_doc_line(node: Node<'_>, src: &str) -> Option<String> {
                 .trim_start_matches("/*")
                 .trim_end_matches("*/")
                 .trim_start_matches('*')
+                .trim_start_matches('#')
                 .trim();
             if !trimmed.is_empty() {
                 return Some(sanitize_inline(trimmed));

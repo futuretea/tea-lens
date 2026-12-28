@@ -7,8 +7,8 @@ use crate::error::AppError;
 use crate::protocol::{Confidence, FileOutline, OutlineData, ResponseEnvelope};
 use crate::syntax::analyze_file;
 use crate::workspace::{
-    detect_file_language, read_source_bounded, relative_display, resolve_in_workspace,
-    resolve_workspace_root,
+    detect_file_language, is_ignored_crawl_dir, read_source_bounded, relative_display,
+    resolve_in_workspace, resolve_workspace_root,
 };
 
 pub struct OutlineOptions {
@@ -80,10 +80,7 @@ fn collect_outline_files(
         .git_exclude(true)
         .filter_entry(|entry| {
             let name = entry.file_name().to_string_lossy();
-            !matches!(
-                name.as_ref(),
-                "node_modules" | "target" | "vendor" | "dist" | ".git"
-            )
+            !is_ignored_crawl_dir(&name)
         })
         .build();
     for entry in walker.flatten() {

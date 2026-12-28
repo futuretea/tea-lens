@@ -30,7 +30,11 @@ impl TestEnv {
             .env("TEA_LENS_HOME", self.home.path())
             .env_remove("TEA_LENS_GO_LSP")
             .env_remove("TEA_LENS_TS_LSP")
-            .env_remove("TEA_LENS_RUST_LSP");
+            .env_remove("TEA_LENS_RUST_LSP")
+            .env_remove("TEA_LENS_PYTHON_LSP")
+            .env_remove("TEA_LENS_JAVA_LSP")
+            .env_remove("TEA_LENS_CPP_LSP")
+            .env_remove("TEA_LENS_C_LSP");
         if let Some((k, v)) = &self.lsp_override {
             cmd.env(k, v);
         }
@@ -1110,18 +1114,417 @@ fn test_scoped_workspace_bins_isolation_and_revocation() {
         .output();
 }
 
+fn test_python_l1_l3_and_venv_trust_isolation() {
+    let exe = std::env::current_exe().expect("current test exe");
+    let state_home = tempfile::tempdir().expect("create shared state home");
+    let empty_home = tempfile::tempdir().expect("create empty HOME");
+    let empty_path_dir = tempfile::tempdir().expect("create empty PATH dir");
+
+    let py_ws = tempfile::tempdir().expect("create python workspace");
+    fs::write(
+        py_ws.path().join("pyproject.toml"),
+        "[project]\nname = \"pydemo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::create_dir_all(py_ws.path().join("app")).unwrap();
+    fs::create_dir_all(py_ws.path().join("tests")).unwrap();
+    fs::create_dir_all(py_ws.path().join("venv/lib")).unwrap();
+    fs::create_dir_all(py_ws.path().join("__pycache__")).unwrap();
+
+    fs::write(
+        py_ws.path().join("app/__init__.py"),
+        "from .auth import AuthService\n",
+    )
+    .unwrap();
+    fs::write(
+        py_ws.path().join("app/auth.py"),
+        "MAX_TRIES = 3\n\nclass AuthService:\n    \"\"\"Verify bearer tokens.\"\"\"\n\n    @staticmethod\n    async def verify_token(token: str) -> bool:\n        \"\"\"Check token validity.\"\"\"\n        return bool(token)\n\n    def _internal(self) -> None:\n        pass\n",
+    )
+    .unwrap();
+    fs::write(
+        py_ws.path().join("app/caller.py"),
+        "from .auth import AuthService\n\nasync def handle(tok: str) -> bool:\n    return await AuthService.verify_token(tok)\n",
+    )
+    .unwrap();
+    fs::write(
+        py_ws.path().join("tests/test_auth.py"),
+        "from app.auth import AuthService\n\nasync def test_verify() -> None:\n    assert await AuthService.verify_token('ok')\n",
+    )
+    .unwrap();
+    // Noise dirs that MUST be ignored by L1 crawls and completeness scans.
+    fs::write(
+        py_ws.path().join("venv/lib/noise.py"),
+        "def verify_token(): pass\n",
+    )
+    .unwrap();
+    fs::write(
+        py_ws.path().join("__pycache__/noise.py"),
+        "def verify_token(): pass\n",
+    )
+    .unwrap();
+
+    let venv_bin_dir = if cfg!(windows) {
+        py_ws.path().join(".venv").join("Scripts")
+    } else {
+        py_ws.path().join(".venv").join("bin")
+    };
+    fs::create_dir_all(&venv_bin_dir).unwrap();
+    let bin_name = if cfg!(windows) {
+        "basedpyright-langserver.exe"
+    } else {
+        "basedpyright-langserver"
+    };
+    fs::copy(&exe, venv_bin_dir.join(bin_name)).expect("copy mock basedpyright-langserver");
+
+    let run_isolated = |args: &[&str]| -> (i32, Value) {
+        let mut full = args.to_vec();
+        full.push("--json");
+        let out = Command::new(TEA_LENS_BIN)
+            .current_dir(py_ws.path())
+            .args(&full)
+            .env("TEA_LENS_HOME", state_home.path())
+            .env("HOME", empty_home.path())
+            .env("USERPROFILE", empty_home.path())
+            .env("PATH", empty_path_dir.path())
+            .env_remove("TEA_LENS_PYTHON_LSP")
+            .env_remove("TEA_LENS_ALLOW_WORKSPACE_BINS")
+            .output()
+            .expect("spawn tea-lens");
+        let code = out.status.code().unwrap_or(-1);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let raw = if !stdout.trim().is_empty() {
+            stdout.as_ref()
+        } else {
+            stderr.as_ref()
+        };
+        let val: Value = serde_json::from_str(raw).unwrap_or_else(|e| {
+            panic!("Invalid JSON (exit {code}): {e}\nSTDOUT:\n{stdout}\nSTDERR:\n{stderr}")
+        });
+        (code, val)
+    };
+
+    // 1. L1 outline extracts Python symbols/docstrings and skips venv/ and __pycache__/.
+    let (oc, outline) = run_isolated(&["outline", ".", "--exported"]);
+    assert_eq!(oc, 0, "outline failed: {outline}");
+    let files = outline["data"]["files"].as_array().unwrap();
+    assert!(
+        !files
+            .iter()
+            .any(|f| f["file"].as_str().unwrap_or("").contains("venv")
+                || f["file"].as_str().unwrap_or("").contains("__pycache__")),
+        "outline must ignore venv/ and __pycache__/: {outline}"
+    );
+    let auth_file = files
+        .iter()
+        .find(|f| f["file"] == "app/auth.py")
+        .expect("app/auth.py in outline");
+    assert_eq!(auth_file["language"], "python");
+    let items = auth_file["items"].as_array().unwrap();
+    assert!(
+        items
+            .iter()
+            .any(|i| i["name"] == "AuthService" && i["kind"] == "class")
+    );
+    assert!(items.iter().any(|i| {
+        i["name"] == "verify_token"
+            && i["container"] == "AuthService"
+            && i["doc"] == "Check token validity."
+    }));
+    assert!(
+        !items.iter().any(|i| i["name"] == "_internal"),
+        "--exported should exclude _internal"
+    );
+
+    // 2. Doctor without --allow-workspace-bins refuses .venv/bin and reports install_hint.
+    let (dc0, d0) = run_isolated(&["doctor"]);
+    assert_eq!(dc0, 0);
+    assert!(
+        d0["data"]["l1_tree_sitter"]
+            .as_str()
+            .unwrap_or("")
+            .contains("python")
+    );
+    let py_b0 = d0["data"]["backends"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["language"] == "python")
+        .expect("python backend in doctor");
+    assert_eq!(py_b0["detected_in_workspace"], true);
+    assert_eq!(py_b0["status"], "missing_lsp_fallback_l1");
+    assert!(
+        py_b0["install_hint"]
+            .as_str()
+            .unwrap_or("")
+            .contains("basedpyright")
+    );
+
+    // 3. Doctor WITH --allow-workspace-bins resolves .venv/bin/basedpyright-langserver.
+    let (dc1, d1) = run_isolated(&["--allow-workspace-bins", "doctor"]);
+    assert_eq!(dc1, 0);
+    let py_b1 = d1["data"]["backends"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["language"] == "python")
+        .unwrap();
+    assert_eq!(py_b1["status"], "ready");
+
+    // 4. L3 inspect + impact (grouping test_auth.py into tests) using trusted .venv/bin LSP.
+    let (ic, inspect) = run_isolated(&[
+        "--allow-workspace-bins",
+        "inspect",
+        "app/auth.py::AuthService.verify_token",
+    ]);
+    assert_eq!(ic, 0, "python inspect failed: {inspect}");
+    assert_eq!(inspect["language"], "python");
+    assert_eq!(inspect["backend"], "basedpyright-langserver");
+    assert_eq!(inspect["confidence"], "exact");
+
+    let (imc, impact) = run_isolated(&[
+        "--allow-workspace-bins",
+        "impact",
+        "app/auth.py::AuthService.verify_token",
+    ]);
+    assert_eq!(imc, 0, "python impact failed: {impact}");
+    assert_eq!(impact["confidence"], "exact");
+    assert!(
+        impact["data"]["tests"]["total"].as_u64().unwrap_or(0) >= 1,
+        "tests/test_auth.py should be grouped under tests: {impact}"
+    );
+    assert!(
+        impact["data"]["callers"]["total"].as_u64().unwrap_or(0) >= 1,
+        "app/caller.py should be grouped under callers: {impact}"
+    );
+
+    // 5. Trust revocation: re-querying WITHOUT --allow-workspace-bins evicts the .venv worker.
+    let (rc, revoked) = run_isolated(&["inspect", "app/auth.py::AuthService.verify_token"]);
+    assert_eq!(rc, 0, "revoked python inspect failed: {revoked}");
+    assert_eq!(
+        revoked["confidence"], "textual",
+        "revoked python workspace must evict .venv worker: {revoked}"
+    );
+
+    let _ = Command::new(TEA_LENS_BIN)
+        .args(["daemon", "stop"])
+        .env("TEA_LENS_HOME", state_home.path())
+        .output();
+}
+
+fn test_java_and_c_cpp_l1_l3_and_worker_sharing() {
+    // 1. Java workspace: L1 outline, doctor, L3 inspect + impact test grouping.
+    let java_ws = tempfile::tempdir().expect("create java workspace");
+    fs::write(java_ws.path().join("pom.xml"), "<project></project>\n").unwrap();
+    fs::create_dir_all(java_ws.path().join("src/main/java/com/acme")).unwrap();
+    fs::create_dir_all(java_ws.path().join("src/test/java/com/acme")).unwrap();
+    fs::write(
+        java_ws
+            .path()
+            .join("src/main/java/com/acme/AuthService.java"),
+        "package com.acme;\n\n/** Authenticates tokens. */\npublic class AuthService {\n    public boolean verifyToken(String tok) {\n        return tok != null;\n    }\n    private void internalAudit() {}\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        java_ws.path().join("src/main/java/com/acme/Caller.java"),
+        "package com.acme;\npublic class Caller {\n    public boolean run(AuthService s) { return s.verifyToken(\"ok\"); }\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        java_ws
+            .path()
+            .join("src/test/java/com/acme/AuthServiceTest.java"),
+        "package com.acme;\npublic class AuthServiceTest {\n    void t() { new AuthService().verifyToken(\"ok\"); }\n}\n",
+    )
+    .unwrap();
+
+    let java_env = TestEnv::new(Some(("TEA_LENS_JAVA_LSP", mock_lsp_cmd("--mode=pull"))));
+    let (joc, jout) = java_env.run_json(java_ws.path(), &["outline", "src/main", "--exported"]);
+    assert_eq!(joc, 0, "java outline failed: {jout}");
+    let auth_java = jout["data"]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| {
+            f["file"]
+                .as_str()
+                .unwrap_or("")
+                .ends_with("AuthService.java")
+        })
+        .expect("AuthService.java in outline");
+    assert_eq!(auth_java["language"], "java");
+    let jitems = auth_java["items"].as_array().unwrap();
+    assert!(jitems.iter().any(|i| i["name"] == "AuthService"));
+    assert!(
+        jitems
+            .iter()
+            .any(|i| i["name"] == "verifyToken" && i["container"] == "AuthService")
+    );
+    assert!(!jitems.iter().any(|i| i["name"] == "internalAudit"));
+
+    let (jic, jimp) = java_env.run_json(
+        java_ws.path(),
+        &[
+            "impact",
+            "src/main/java/com/acme/AuthService.java::AuthService.verifyToken",
+        ],
+    );
+    assert_eq!(jic, 0, "java impact failed: {jimp}");
+    assert_eq!(jimp["language"], "java");
+    assert_eq!(jimp["confidence"], "exact");
+    assert!(jimp["data"]["callers"]["total"].as_u64().unwrap_or(0) >= 1);
+    assert!(jimp["data"]["tests"]["total"].as_u64().unwrap_or(0) >= 1);
+
+    // 2. Mixed C + C++ workspace: `.c` and `.cpp`/`.h` share ONE `cpp` worker.
+    let cpp_ws = tempfile::tempdir().expect("create c/cpp workspace");
+    fs::write(
+        cpp_ws.path().join("CMakeLists.txt"),
+        "cmake_minimum_required(VERSION 3.20)\nproject(demo)\n",
+    )
+    .unwrap();
+    fs::create_dir_all(cpp_ws.path().join("include")).unwrap();
+    fs::create_dir_all(cpp_ws.path().join("src")).unwrap();
+    fs::create_dir_all(cpp_ws.path().join("tests")).unwrap();
+    fs::write(
+        cpp_ws.path().join("include/auth.h"),
+        "#pragma once\nint verify_token(const char *tok);\n",
+    )
+    .unwrap();
+    fs::write(
+        cpp_ws.path().join("src/auth.c"),
+        "#include \"auth.h\"\nstatic int helper(int n) { return n; }\nint verify_token(const char *tok) { return helper(tok != 0); }\n",
+    )
+    .unwrap();
+    fs::write(
+        cpp_ws.path().join("src/service.cpp"),
+        "#include \"auth.h\"\nnamespace acme {\nclass Gate {\npublic:\n  bool allow(const char *t) { return verify_token(t) != 0; }\n};\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        cpp_ws.path().join("tests/auth_test.cpp"),
+        "#include \"auth.h\"\nint main() { return verify_token(\"ok\") ? 0 : 1; }\n",
+    )
+    .unwrap();
+
+    let cpp_env = TestEnv::new(Some(("TEA_LENS_CPP_LSP", mock_lsp_cmd("--mode=pull"))));
+    let (coc, cout) = cpp_env.run_json(cpp_ws.path(), &["outline", ".", "--exported"]);
+    assert_eq!(coc, 0, "c/cpp outline failed: {cout}");
+    let cfiles = cout["data"]["files"].as_array().unwrap();
+    let c_file = cfiles
+        .iter()
+        .find(|f| f["file"] == "src/auth.c")
+        .expect("src/auth.c in outline");
+    assert_eq!(c_file["language"], "c");
+    assert!(
+        c_file["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["name"] == "verify_token")
+    );
+    let cpp_file = cfiles
+        .iter()
+        .find(|f| f["file"] == "src/service.cpp")
+        .expect("src/service.cpp in outline");
+    assert_eq!(cpp_file["language"], "cpp");
+    assert!(
+        cpp_file["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["name"] == "allow" && i["container"] == "acme.Gate")
+    );
+
+    let (cic, cimp) = cpp_env.run_json(cpp_ws.path(), &["impact", "src/auth.c::verify_token"]);
+    assert_eq!(cic, 0, "c impact failed: {cimp}");
+    assert_eq!(cimp["confidence"], "exact");
+    assert!(cimp["data"]["callers"]["total"].as_u64().unwrap_or(0) >= 1);
+    assert!(cimp["data"]["tests"]["total"].as_u64().unwrap_or(0) >= 1);
+
+    // Querying a .cpp file in the same workspace reuses the single shared `cpp` worker.
+    let (c2c, c2res) = cpp_env.run_json(
+        cpp_ws.path(),
+        &["inspect", "src/service.cpp::acme.Gate.allow"],
+    );
+    assert_eq!(c2c, 0, "cpp inspect failed: {c2res}");
+    let (sc, status) = cpp_env.run_json(cpp_ws.path(), &["daemon", "status"]);
+    assert_eq!(sc, 0);
+    let workers = status["data"]["workers"].as_array().unwrap();
+    assert_eq!(
+        workers.len(),
+        1,
+        "C and C++ files in the same workspace must share one clangd worker: {status}"
+    );
+    assert_eq!(workers[0]["language"], "cpp");
+}
+
+fn test_live_clangd_smoke() {
+    let has_clangd = Command::new("clangd")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !has_clangd {
+        println!("  [SKIP] live clangd test (clangd not found on PATH)");
+        return;
+    }
+
+    let ws = tempfile::tempdir().expect("create live clangd workspace");
+    fs::write(ws.path().join("compile_flags.txt"), "-std=c++17\n").unwrap();
+    fs::write(
+        ws.path().join("math.hpp"),
+        "#pragma once\nint add_numbers(int a, int b);\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.path().join("math.cpp"),
+        "#include \"math.hpp\"\nint add_numbers(int a, int b) { return a + b; }\nint caller() { return add_numbers(2, 3); }\n",
+    )
+    .unwrap();
+
+    let env = TestEnv::new(None);
+    let (dc, doc) = env.run_json(ws.path(), &["doctor"]);
+    assert_eq!(dc, 0);
+    let cpp_b = doc["data"]["backends"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["language"] == "cpp")
+        .expect("cpp backend in doctor");
+    assert_eq!(cpp_b["detected_in_workspace"], true);
+    assert_eq!(cpp_b["status"], "ready");
+
+    let (ic, insp) = env.run_json(ws.path(), &["inspect", "math.cpp::add_numbers"]);
+    assert_eq!(ic, 0, "live clangd inspect failed: {insp}");
+    assert_eq!(insp["backend"], "clangd");
+    assert_eq!(insp["data"]["symbol"], "add_numbers");
+    assert!(
+        insp["data"]["definition"]["file"]
+            .as_str()
+            .is_some_and(|f| f.ends_with("math.cpp") || f.ends_with("math.hpp")),
+        "live clangd should resolve definition: {insp}"
+    );
+
+    let (cc, chk) = env.run_json(ws.path(), &["check", "math.cpp", "--wait-ms", "4000"]);
+    assert_eq!(cc, 0, "live clangd check failed: {chk}");
+    assert_eq!(chk["backend"], "clangd");
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    if Path::new(&args[0])
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .is_some_and(|s| s.eq_ignore_ascii_case("tsgo"))
-    {
-        if args.iter().any(|a| a == "--version") {
-            println!("tsgo 0.0.1-mock");
-            return;
+    if let Some(stem) = Path::new(&args[0]).file_stem().and_then(|s| s.to_str()) {
+        if stem.eq_ignore_ascii_case("tsgo") {
+            if args.iter().any(|a| a == "--version") {
+                println!("tsgo 0.0.1-mock");
+                return;
+            }
+            if args.iter().any(|a| a == "--lsp") {
+                common::mock_lsp::run_mock_lsp(&["--mode=pull".into()]);
+                return;
+            }
         }
-        if args.iter().any(|a| a == "--lsp") {
+        if stem.eq_ignore_ascii_case("basedpyright-langserver")
+            && args.iter().any(|a| a == "--stdio")
+        {
             common::mock_lsp::run_mock_lsp(&["--mode=pull".into()]);
             return;
         }
@@ -1166,6 +1569,15 @@ fn main() {
             "scoped_workspace_bins_isolation_and_revocation",
             test_scoped_workspace_bins_isolation_and_revocation,
         ),
+        (
+            "python_l1_l3_and_venv_trust_isolation",
+            test_python_l1_l3_and_venv_trust_isolation,
+        ),
+        (
+            "java_and_c_cpp_l1_l3_and_worker_sharing",
+            test_java_and_c_cpp_l1_l3_and_worker_sharing,
+        ),
+        ("live_clangd_smoke", test_live_clangd_smoke),
         ("live_rust_analyzer_smoke", test_live_rust_analyzer_smoke),
     ];
 

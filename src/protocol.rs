@@ -9,6 +9,10 @@ pub enum Language {
     TypeScript,
     JavaScript,
     Rust,
+    Python,
+    Java,
+    C,
+    Cpp,
 }
 
 impl Language {
@@ -18,13 +22,18 @@ impl Language {
             Self::TypeScript => "typescript",
             Self::JavaScript => "javascript",
             Self::Rust => "rust",
+            Self::Python => "python",
+            Self::Java => "java",
+            Self::C => "c",
+            Self::Cpp => "cpp",
         }
     }
 
-    /// Canonical worker language group (TS and JS share one TS language server).
+    /// Canonical worker language group (TS/JS share one TS server; C/C++ share one `clangd`).
     pub const fn worker_group(self) -> Self {
         match self {
             Self::JavaScript => Self::TypeScript,
+            Self::C => Self::Cpp,
             other => other,
         }
     }
@@ -35,6 +44,10 @@ impl Language {
             "ts" | "tsx" | "mts" | "cts" => Some(Self::TypeScript),
             "js" | "jsx" | "mjs" | "cjs" => Some(Self::JavaScript),
             "rs" => Some(Self::Rust),
+            "py" | "pyi" => Some(Self::Python),
+            "java" => Some(Self::Java),
+            "c" => Some(Self::C),
+            "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" | "ipp" | "tpp" => Some(Self::Cpp),
             _ => None,
         }
     }
@@ -43,6 +56,10 @@ impl Language {
         match self {
             Self::Go => "go",
             Self::Rust => "rust",
+            Self::Python => "python",
+            Self::Java => "java",
+            Self::C => "c",
+            Self::Cpp => "cpp",
             Self::TypeScript => {
                 if ext.eq_ignore_ascii_case("tsx") {
                     "typescriptreact"
@@ -67,6 +84,11 @@ impl Language {
                 &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"]
             }
             Self::Rust => &["rs"],
+            Self::Python => &["py", "pyi"],
+            Self::Java => &["java"],
+            Self::C | Self::Cpp => &[
+                "c", "h", "cc", "cpp", "cxx", "hpp", "hh", "hxx", "ipp", "tpp",
+            ],
         }
     }
 }
@@ -385,4 +407,73 @@ pub struct DaemonStatusData {
     pub endpoint: String,
     pub log_path: String,
     pub workers: Vec<WorkerSummary>,
+}
+
+/// Heuristic test-file classifier across Go, TypeScript/JS, Rust, Python, Java, and C/C++.
+pub fn is_test_file(rel_path: &str) -> bool {
+    let lower = rel_path.to_ascii_lowercase();
+    let file_name = lower.rsplit('/').next().unwrap_or(&lower);
+    let in_test_dir = lower.starts_with("tests/")
+        || lower.starts_with("test/")
+        || lower.contains("/tests/")
+        || lower.contains("/test/")
+        || lower.contains("/__tests__/");
+    if in_test_dir {
+        return true;
+    }
+    if rel_path.ends_with("IT.java") {
+        return true;
+    }
+    const TEST_SUFFIXES: &[&str] = &[
+        "_test.go",
+        ".test.ts",
+        ".test.tsx",
+        ".spec.ts",
+        ".spec.tsx",
+        ".test.js",
+        ".spec.js",
+        "_test.rs",
+        "_tests.rs",
+        "_test.py",
+        "test.java",
+        "tests.java",
+        "_test.c",
+        "_test.cc",
+        "_test.cpp",
+        "_unittest.cc",
+        "_unittest.cpp",
+    ];
+    if TEST_SUFFIXES.iter().any(|s| lower.ends_with(s)) {
+        return true;
+    }
+    file_name.starts_with("test_")
+        && matches!(
+            file_name.rsplit_once('.').map(|(_, ext)| ext),
+            Some("py" | "c" | "cc" | "cpp")
+        )
+}
+
+/// Directory names always skipped by L1 tree-sitter crawls, completeness scans, and bare-symbol lookup.
+pub fn is_ignored_crawl_dir(name: &str) -> bool {
+    matches!(
+        name,
+        "node_modules"
+            | "target"
+            | "vendor"
+            | "dist"
+            | ".git"
+            | ".venv"
+            | "venv"
+            | "__pycache__"
+            | ".mypy_cache"
+            | ".pytest_cache"
+            | ".ruff_cache"
+            | ".tox"
+            | "site-packages"
+            | ".gradle"
+            | ".mvn"
+            | "cmake-build-debug"
+            | "cmake-build-release"
+            | ".cache"
+    )
 }

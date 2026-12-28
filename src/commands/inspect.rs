@@ -376,7 +376,66 @@ fn parse_hover_value(value: &Value) -> (Option<String>, Option<String>) {
     let Some(contents) = value.get("contents") else {
         return (None, None);
     };
-    let text = match contents {
+    let text = hover_contents_to_string(contents);
+    if text.is_empty() {
+        return (None, None);
+    }
+
+    // Collect leading fenced code blocks (before prose/`---`) and remaining doc prose.
+    // Servers like rust-analyzer emit `[module_path_block, signature_block]` before docs.
+    let mut in_fence = false;
+    let mut saw_doc_content = false;
+    let mut current_block: Vec<&str> = Vec::new();
+    let mut leading_blocks: Vec<String> = Vec::new();
+    let mut doc_lines: Vec<String> = Vec::new();
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            if in_fence {
+                in_fence = false;
+                if !saw_doc_content && !current_block.is_empty() {
+                    leading_blocks.push(sanitize_inline(&current_block.join(" ")));
+                }
+                current_block.clear();
+            } else {
+                in_fence = true;
+            }
+            continue;
+        }
+        if in_fence {
+            if !saw_doc_content {
+                current_block.push(line);
+            }
+            continue;
+        }
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed == "---" {
+            if !leading_blocks.is_empty() {
+                saw_doc_content = true;
+            }
+            continue;
+        }
+        saw_doc_content = true;
+        doc_lines.push(sanitize_inline(trimmed));
+    }
+
+    let signature = pick_hover_signature(&leading_blocks).or_else(|| {
+        if !doc_lines.is_empty() {
+            Some(doc_lines.remove(0))
+        } else {
+            None
+        }
+    });
+    let doc = (!doc_lines.is_empty())
+        .then(|| doc_lines.into_iter().take(4).collect::<Vec<_>>().join(" "));
+    (signature, doc)
+}
+
+fn hover_contents_to_string(contents: &Value) -> String {
+    match contents {
         Value::String(s) => s.clone(),
         Value::Object(map) => map
             .get("value")
@@ -392,48 +451,19 @@ fn parse_hover_value(value: &Value) -> (Option<String>, Option<String>) {
             })
             .collect::<Vec<_>>()
             .join("\n"),
-        _ => return (None, None),
-    };
-
-    // Extract first fenced code block as signature, remaining non-empty lines as compact doc.
-    let mut in_fence = false;
-    let mut sig_lines = Vec::new();
-    let mut doc_lines = Vec::new();
-    let mut captured_sig = false;
-
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("```") {
-            if in_fence {
-                in_fence = false;
-                captured_sig = true;
-            } else if !captured_sig {
-                in_fence = true;
-            }
-            continue;
-        }
-        if in_fence {
-            sig_lines.push(line);
-        } else if !trimmed.is_empty() && trimmed != "---" {
-            doc_lines.push(sanitize_inline(trimmed));
-        }
+        _ => String::new(),
     }
+}
 
-    let signature = if !sig_lines.is_empty() {
-        Some(sanitize_inline(&sig_lines.join(" ")))
-    } else if !doc_lines.is_empty() {
-        Some(doc_lines.remove(0))
-    } else {
-        None
-    };
+fn is_bare_module_qualifier(block: &str) -> bool {
+    !block.is_empty() && !block.contains([' ', '(', '{', '='])
+}
 
-    let doc = if doc_lines.is_empty() {
-        None
-    } else {
-        let joined = doc_lines.into_iter().take(4).collect::<Vec<_>>().join(" ");
-        Some(joined)
-    };
-    (signature, doc)
+fn pick_hover_signature(leading_blocks: &[String]) -> Option<String> {
+    if leading_blocks.len() >= 2 && is_bare_module_qualifier(&leading_blocks[0]) {
+        return Some(leading_blocks[1].clone());
+    }
+    leading_blocks.first().cloned()
 }
 
 fn extract_bounded_snippet(path: &Path, start_line: u32, context_lines: usize) -> Option<String> {

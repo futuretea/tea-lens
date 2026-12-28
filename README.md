@@ -26,6 +26,9 @@ Optional L3 semantic backends (auto-detected; `tea-lens` falls back gracefully t
 | Go | `gopls` | `go install golang.org/x/tools/gopls@latest` |
 | TypeScript / JS | `tsgo --lsp` (fallback: `typescript-language-server`) | `npm i -g @typescript/native-preview` or `npm i -g typescript-language-server typescript` |
 | Rust | `rust-analyzer` | `rustup component add rust-analyzer` |
+| Python | `basedpyright-langserver` (fallback: `pyright-langserver`) | `uv tool install basedpyright` or `pipx install basedpyright` or `npm i -g pyright` |
+| Java | `jdtls` | `brew install jdtls` (or install Eclipse jdtls on `PATH`) |
+| C / C++ | `clangd` | `brew install llvm` (macOS) or `apt install clangd` / `winget install LLVM.LLVM` |
 
 ## Quick Start
 
@@ -45,7 +48,7 @@ tea-lens impact src/lib.rs::compute_score
 # 5. Incremental delta diagnostics after editing a file (session-isolated, quiet when clean)
 tea-lens check src/lib.rs --delta --session main --quiet-when-clean --format agent
 
-# 6. Full workspace native compiler check (go build / tsc --noEmit / cargo check)
+# 6. Full workspace native compiler/typecheck (go build / tsc --noEmit / cargo check / basedpyright)
 tea-lens check --workspace --fail-on-error
 
 # 7. Semantic rename (dry-run returns plan_hash; --apply verifies plan_hash & --forbid-glob)
@@ -62,8 +65,8 @@ The detached daemon starts lazily on the first L3 command (`inspect`, `impact`, 
 ```bash
 tea-lens daemon status
 tea-lens daemon endpoint --json
-tea-lens daemon warm [--language go|ts|rust]
-tea-lens daemon reload [--all] [--language go|ts|rust]
+tea-lens daemon warm [--language go|ts|rust|python|java|c|cpp]
+tea-lens daemon reload [--all] [--language go|ts|rust|python|java|c|cpp]
 tea-lens daemon logs [--lines 80]
 tea-lens daemon stop
 ```
@@ -71,8 +74,8 @@ tea-lens daemon stop
 ## Configuration & Environment Overrides
 
 - `TEA_LENS_HOME`: Override daemon state directory (socket, PID, logs, `config.json`). Defaults to the platform runtime/cache directory with `0700` permissions.
-- `TEA_LENS_GO_LSP`, `TEA_LENS_TS_LSP`, `TEA_LENS_RUST_LSP`: Override LSP command + args for a language (e.g. `TEA_LENS_TS_LSP="tsgo --lsp --stdio"`).
-- `TEA_LENS_ALLOW_WORKSPACE_BINS=1`: Opt in to searching workspace-local `node_modules/.bin` after `PATH` (disabled by default so read-only queries in untrusted repositories never execute repo-supplied binaries).
+- `TEA_LENS_GO_LSP`, `TEA_LENS_TS_LSP`, `TEA_LENS_RUST_LSP`, `TEA_LENS_PYTHON_LSP`, `TEA_LENS_JAVA_LSP`, `TEA_LENS_CPP_LSP` (or `TEA_LENS_C_LSP`): Override LSP command + args for a language (e.g. `TEA_LENS_TS_LSP="tsgo --lsp --stdio"`, `TEA_LENS_PYTHON_LSP="basedpyright-langserver --stdio"`, `TEA_LENS_CPP_LSP="clangd --background-index"`).
+- `TEA_LENS_ALLOW_WORKSPACE_BINS=1`: Opt in to searching workspace-local `node_modules/.bin` and `.venv/bin` (`venv/bin`) after `PATH` (disabled by default so read-only queries in untrusted repositories never execute repo-supplied binaries).
 - `$TEA_LENS_HOME/config.json`: Optional JSON configuration for `idle_ttl_secs`, `max_workers`, `allow_workspace_bins`, and per-language `servers` overrides.
 
 See [docs/protocol.md](docs/protocol.md) for the full JSON response envelope, exit codes, symbol addressing grammar, and A/B agent evaluation protocol.

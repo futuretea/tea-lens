@@ -26,7 +26,14 @@ pub fn run_doctor(
     let detected = detect_workspace_languages(&workspace);
 
     let mut backends = Vec::new();
-    for lang in [Language::Go, Language::TypeScript, Language::Rust] {
+    for lang in [
+        Language::Go,
+        Language::TypeScript,
+        Language::Rust,
+        Language::Python,
+        Language::Java,
+        Language::Cpp,
+    ] {
         let is_detected = detected.contains(&lang);
         let resolved =
             resolve_backend_with_opts(&workspace, lang_root, lang, &config, allow_workspace_bins);
@@ -59,7 +66,7 @@ pub fn run_doctor(
         Confidence::Exact,
         started.elapsed().as_millis() as u64,
         DoctorData {
-            l1_tree_sitter: "ready (go, typescript/js, rust)".into(),
+            l1_tree_sitter: "ready (go, typescript/js, rust, python, java, c/c++)".into(),
             daemon_running,
             state_dir: state_dir.display().to_string(),
             backends,

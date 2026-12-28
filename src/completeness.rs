@@ -7,7 +7,7 @@ use ignore::WalkBuilder;
 
 use crate::error::sanitize_inline;
 use crate::protocol::{CompletenessReport, Language, LocationHit};
-use crate::workspace::{MAX_SOURCE_FILE_BYTES, relative_display};
+use crate::workspace::{MAX_SOURCE_FILE_BYTES, is_ignored_crawl_dir, relative_display};
 
 const MAX_TEXTUAL_MATCHES: usize = 2_000;
 const SCAN_TIMEOUT: Duration = Duration::from_secs(3);
@@ -82,10 +82,7 @@ pub fn scan_textual_occurrences(
         .git_exclude(true)
         .filter_entry(|entry| {
             let name = entry.file_name().to_string_lossy();
-            !matches!(
-                name.as_ref(),
-                "node_modules" | "target" | "vendor" | "dist" | ".git"
-            )
+            !is_ignored_crawl_dir(&name)
         })
         .build();
 

@@ -424,7 +424,7 @@ async fn resolve_target_files(
         }
         if out.is_empty() {
             return Err(AppError::usage(
-                "None of the specified paths are supported source files (.go, .ts/.tsx/.js/.jsx, .rs).",
+                "None of the specified paths are supported source files (.go, .ts/.tsx/.js/.jsx, .rs, .py/.pyi, .java, .c/.h/.cpp/.hpp).",
                 None,
             ));
         }

@@ -2,6 +2,7 @@ pub mod agent_format;
 pub mod check;
 pub mod check_workspace;
 pub mod daemon;
+pub mod dependents;
 pub mod doctor;
 pub mod impact;
 pub mod inspect;

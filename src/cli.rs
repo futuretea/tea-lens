@@ -21,7 +21,7 @@ pub struct Cli {
     #[arg(short = 'C', long = "root", global = true)]
     pub root: Option<String>,
 
-    /// Opt in to searching `<workspace>/node_modules/.bin` for this invocation only (trusted repos).
+    /// Opt in to searching workspace bins (`node_modules/.bin`, `.venv/bin`) for this invocation only (trusted repos).
     #[arg(long, global = true)]
     pub allow_workspace_bins: bool,
 
@@ -91,7 +91,7 @@ pub enum Command {
         /// Also check local files that import the target file(s) via L1 import graph.
         #[arg(long)]
         dependents: bool,
-        /// Run native project compilers (`go build ./...`, `tsc --noEmit`, `cargo check`) concurrently.
+        /// Run native project compilers/typecheckers (`go build`, `tsc --noEmit`, `cargo check`, `basedpyright`/`mypy`, `mvn`/`gradle`, `cmake --build`) concurrently.
         #[arg(long)]
         workspace: bool,
         /// Maximum wait time in milliseconds (defaults to 1200ms for file/delta mode, 60000ms for --workspace).
@@ -155,7 +155,7 @@ pub enum DaemonAction {
     Endpoint,
     /// Pre-warm LSP worker(s) for the current workspace.
     Warm {
-        /// Restrict warmup to one language (`go`, `ts`, `rust`).
+        /// Restrict warmup to one language (`go`, `ts`, `rust`, `python`, `java`, `c`, `cpp`).
         #[arg(long)]
         language: Option<String>,
     },
@@ -164,7 +164,7 @@ pub enum DaemonAction {
         /// Reload workers across all workspaces instead of only the current workspace.
         #[arg(long)]
         all: bool,
-        /// Restrict reload to one language (`go`, `ts`, `rust`).
+        /// Restrict reload to one language (`go`, `ts`, `rust`, `python`, `java`, `c`, `cpp`).
         #[arg(long)]
         language: Option<String>,
     },

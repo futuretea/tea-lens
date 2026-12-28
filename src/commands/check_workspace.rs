@@ -5,8 +5,7 @@ use std::time::{Duration, Instant};
 use tokio::process::Command as TokioCommand;
 use tokio::task::JoinSet;
 
-use ignore::WalkBuilder;
-
+pub(crate) use crate::commands::dependents::discover_local_dependents;
 use crate::error::{AppError, sanitize_inline};
 use crate::lsp::backends::{
     detect_compiler_binary_with_opts, detect_workspace_languages, load_config, resolve_state_dir,
@@ -14,8 +13,6 @@ use crate::lsp::backends::{
 use crate::protocol::{
     CheckData, CompilerCheckSection, Confidence, DiagnosticItem, Language, ResponseEnvelope,
 };
-use crate::syntax::analyze_file;
-use crate::workspace::{detect_file_language, read_source_bounded};
 
 const MAX_COMPILER_OUTPUT_LINES: usize = 60;
 const MAX_COMPILER_OUTPUT_BYTES: usize = 8 * 1024;
@@ -148,7 +145,7 @@ fn empty_workspace_check_response(
         },
     );
     env.warnings.push(
-        "No Go (`go.mod`/`go.work`), TypeScript (`tsconfig.json`), or Rust (`Cargo.toml`) project markers found in workspace root."
+        "No supported project markers found (Go, TypeScript, Rust, Python, Java, or C/C++) in workspace root."
             .into(),
     );
     env
@@ -198,8 +195,68 @@ fn resolve_compiler_plan(
             vec!["check".into(), "--message-format=short".into()],
             "cargo check --message-format=short".into(),
         ),
+        Language::Python => {
+            let bin_name = compiler
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("basedpyright");
+            if bin_name.to_ascii_lowercase().starts_with("mypy") {
+                (vec![".".into()], format!("{bin_name} ."))
+            } else {
+                (Vec::new(), bin_name.to_string())
+            }
+        }
+        Language::Java => java_compiler_args(&compiler),
+        Language::C | Language::Cpp => {
+            cpp_compiler_args(workspace, &compiler, warnings, skipped_any)?
+        }
     };
     Some((compiler, args, display_cmd))
+}
+
+fn java_compiler_args(compiler: &Path) -> (Vec<String>, String) {
+    let bin_name = compiler
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("mvn");
+    if bin_name.to_ascii_lowercase().starts_with("gradle") {
+        (
+            vec!["-q".into(), "compileJava".into(), "compileTestJava".into()],
+            format!("{bin_name} -q compileJava compileTestJava"),
+        )
+    } else {
+        (
+            vec!["-q".into(), "test-compile".into()],
+            format!("{bin_name} -q test-compile"),
+        )
+    }
+}
+
+fn cpp_compiler_args(
+    workspace: &Path,
+    compiler: &Path,
+    warnings: &mut Vec<String>,
+    skipped_any: &mut bool,
+) -> Option<(Vec<String>, String)> {
+    let bin_name = compiler
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("cmake");
+    if bin_name.to_ascii_lowercase().starts_with("cmake")
+        && workspace.join("CMakeLists.txt").is_file()
+        && workspace.join("build").join("CMakeCache.txt").is_file()
+    {
+        return Some((
+            vec!["--build".into(), "build".into()],
+            format!("{bin_name} --build build"),
+        ));
+    }
+    *skipped_any = true;
+    warnings.push(
+        "C/C++ workspace build requires a configured `build/CMakeCache.txt` with `cmake`; use file-level `check` with `clangd` or run `cmake -B build -DCMAKE_EXPORT_COMPILE_COMMANDS=ON`."
+            .into(),
+    );
+    None
 }
 
 async fn run_compiler_command(
@@ -303,11 +360,16 @@ fn count_compiler_diagnostics(output: &str) -> (usize, usize) {
         let lower = line.to_ascii_lowercase();
         if lower.contains("error[")
             || lower.contains(": error:")
+            || lower.contains(" - error:")
             || lower.contains("error ts")
+            || lower.starts_with("[error]")
             || (lower.contains(".go:") && !lower.starts_with('#') && !lower.contains("warning"))
         {
             errors += 1;
-        } else if lower.contains(": warning:") || lower.starts_with("warning:") {
+        } else if lower.contains(": warning:")
+            || lower.contains(" - warning:")
+            || lower.starts_with("warning:")
+        {
             warnings += 1;
         }
     }
@@ -337,111 +399,6 @@ fn truncate_compiler_output(raw: &str) -> String {
         lines.push("... (output truncated)".into());
     }
     lines.join("\n")
-}
-
-/// Discover local workspace files that import any of `targets` using L1 tree-sitter imports.
-pub(crate) fn discover_local_dependents(
-    workspace: &Path,
-    targets: &[PathBuf],
-    limit: usize,
-) -> Vec<PathBuf> {
-    let target_set: std::collections::HashSet<&Path> =
-        targets.iter().map(PathBuf::as_path).collect();
-    let target_langs: std::collections::HashSet<Language> = targets
-        .iter()
-        .filter_map(|p| detect_file_language(p).map(Language::worker_group))
-        .collect();
-    let target_stems = collect_target_stems(targets);
-    let go_dirs: std::collections::HashSet<&Path> = targets
-        .iter()
-        .filter(|p| detect_file_language(p) == Some(Language::Go))
-        .filter_map(|p| p.parent())
-        .collect();
-
-    let walker = WalkBuilder::new(workspace)
-        .hidden(true)
-        .git_ignore(true)
-        .git_global(true)
-        .git_exclude(true)
-        .filter_entry(|e| {
-            let name = e.file_name().to_string_lossy();
-            !matches!(
-                name.as_ref(),
-                "node_modules" | "target" | "vendor" | "dist" | ".git"
-            )
-        })
-        .build();
-
-    let mut dependents = Vec::new();
-    for entry in walker.flatten() {
-        if dependents.len() >= limit {
-            break;
-        }
-        let path = entry.path();
-        if !path.is_file() || target_set.contains(path) {
-            continue;
-        }
-        let Some(lang) = detect_file_language(path) else {
-            continue;
-        };
-        if !target_langs.contains(&lang.worker_group()) {
-            continue;
-        }
-        if (lang == Language::Go && path.parent().is_some_and(|dir| go_dirs.contains(dir)))
-            || file_imports_any_stem(lang, path, &target_stems)
-        {
-            dependents.push(path.to_path_buf());
-        }
-    }
-    dependents
-}
-
-fn collect_target_stems(targets: &[PathBuf]) -> std::collections::HashSet<String> {
-    targets
-        .iter()
-        .filter_map(|p| {
-            let stem = p.file_stem()?.to_str()?;
-            if stem == "mod" || stem == "index" {
-                p.parent()?.file_name()?.to_str().map(str::to_string)
-            } else {
-                Some(stem.to_string())
-            }
-        })
-        .collect()
-}
-
-fn file_imports_any_stem(
-    lang: Language,
-    path: &Path,
-    target_stems: &std::collections::HashSet<String>,
-) -> bool {
-    let Ok(content) = read_source_bounded(path) else {
-        return false;
-    };
-    let Ok(info) = analyze_file(lang, path, &content) else {
-        return false;
-    };
-    info.local_imports.iter().any(|imp| {
-        let cleaned = imp
-            .trim()
-            .trim_end_matches(';')
-            .trim_end_matches(".ts")
-            .trim_end_matches(".tsx")
-            .trim_end_matches(".js")
-            .trim_end_matches(".jsx")
-            .trim_end_matches(".mjs")
-            .trim_end_matches(".cjs");
-        cleaned
-            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '$')
-            .filter(|seg| {
-                !seg.is_empty()
-                    && !matches!(
-                        *seg,
-                        "use" | "pub" | "crate" | "super" | "self" | "mod" | "as"
-                    )
-            })
-            .any(|seg| target_stems.contains(seg))
-    })
 }
 
 pub fn format_check_human(env: &ResponseEnvelope<CheckData>) -> String {

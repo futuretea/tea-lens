@@ -14,6 +14,29 @@ pub fn canonicalize_existing_path(path: &Path) -> Option<PathBuf> {
     fs::canonicalize(path).ok()
 }
 
+const WORKSPACE_MANIFEST_MARKERS: &[&str] = &[
+    "Cargo.toml",
+    "go.mod",
+    "tsconfig.json",
+    "package.json",
+    "pyproject.toml",
+    "pyrightconfig.json",
+    "setup.py",
+    "setup.cfg",
+    "requirements.txt",
+    "Pipfile",
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    "settings.gradle",
+    "settings.gradle.kts",
+    "compile_commands.json",
+    "CMakeLists.txt",
+    "meson.build",
+    ".clangd",
+    "compile_flags.txt",
+];
+
 /// Resolve the canonical workspace/worktree root for a target path or cwd.
 pub fn resolve_workspace_root(start: &Path) -> Result<PathBuf, AppError> {
     let base = if start.is_file() {
@@ -29,7 +52,7 @@ pub fn resolve_workspace_root(start: &Path) -> Result<PathBuf, AppError> {
     })?;
 
     // Prefer nearest language/git worktree root marker, checking `.git` (file or dir for worktrees)
-    // and workspace manifests (`go.work`, `Cargo.toml`, `tsconfig.json`, `go.mod`, `package.json`).
+    // and workspace manifests.
     let mut best_manifest: Option<PathBuf> = None;
     for ancestor in canonical.ancestors() {
         if ancestor.join("go.work").is_file() {
@@ -39,10 +62,9 @@ pub fn resolve_workspace_root(start: &Path) -> Result<PathBuf, AppError> {
             return Ok(ancestor.to_path_buf());
         }
         if best_manifest.is_none()
-            && (ancestor.join("Cargo.toml").is_file()
-                || ancestor.join("go.mod").is_file()
-                || ancestor.join("tsconfig.json").is_file()
-                || ancestor.join("package.json").is_file())
+            && WORKSPACE_MANIFEST_MARKERS
+                .iter()
+                .any(|marker| ancestor.join(marker).is_file())
         {
             best_manifest = Some(ancestor.to_path_buf());
         }
@@ -59,6 +81,28 @@ pub fn resolve_language_root(workspace_root: &Path, file: &Path, lang: Language)
         Language::TypeScript | Language::JavaScript => {
             &["tsconfig.json", "jsconfig.json", "package.json"]
         }
+        Language::Python => &[
+            "pyproject.toml",
+            "pyrightconfig.json",
+            "setup.py",
+            "setup.cfg",
+            "requirements.txt",
+            "Pipfile",
+        ],
+        Language::Java => &[
+            "settings.gradle.kts",
+            "settings.gradle",
+            "pom.xml",
+            "build.gradle.kts",
+            "build.gradle",
+        ],
+        Language::C | Language::Cpp => &[
+            "compile_commands.json",
+            "CMakeLists.txt",
+            "meson.build",
+            ".clangd",
+            "compile_flags.txt",
+        ],
     };
 
     // For Go workspaces and Cargo workspaces, prefer the highest matching workspace root within `workspace_root`.
@@ -448,22 +492,7 @@ pub fn path_from_uri(uri: &str) -> Option<PathBuf> {
     Url::parse(uri).ok()?.to_file_path().ok()
 }
 
-/// Heuristic test-file classifier across Go, TypeScript/JS, and Rust.
-pub fn is_test_file(rel_path: &str) -> bool {
-    let lower = rel_path.to_ascii_lowercase();
-    lower.ends_with("_test.go")
-        || lower.ends_with(".test.ts")
-        || lower.ends_with(".test.tsx")
-        || lower.ends_with(".spec.ts")
-        || lower.ends_with(".spec.tsx")
-        || lower.ends_with(".test.js")
-        || lower.ends_with(".spec.js")
-        || lower.starts_with("tests/")
-        || lower.contains("/tests/")
-        || lower.contains("/__tests__/")
-        || lower.ends_with("_test.rs")
-        || lower.ends_with("_tests.rs")
-}
+pub use crate::protocol::{is_ignored_crawl_dir, is_test_file};
 
 #[cfg(test)]
 mod tests {
@@ -489,7 +518,19 @@ mod tests {
         assert!(is_test_file("pkg/foo_test.go"));
         assert!(is_test_file("src/app.spec.tsx"));
         assert!(is_test_file("tests/integration.rs"));
+        assert!(is_test_file("pkg/test_auth.py"));
+        assert!(is_test_file("pkg/auth_test.py"));
+        assert!(is_test_file("src/test/java/com/acme/AuthTest.java"));
+        assert!(is_test_file("src/main/java/AuthServiceTest.java"));
+        assert!(is_test_file("src/main/java/AuthServiceIT.java"));
+        assert!(is_test_file("src/auth_test.cpp"));
+        assert!(is_test_file("src/test_auth.c"));
         assert!(!is_test_file("src/provider.ts"));
+        assert!(!is_test_file("pkg/auth.py"));
+        assert!(!is_test_file("src/main/java/com/acme/AuthService.java"));
+        assert!(!is_test_file("src/main/java/com/acme/Audit.java"));
+        assert!(!is_test_file("src/main/java/com/acme/Commit.java"));
+        assert!(!is_test_file("src/auth.cpp"));
     }
 
     #[test]

@@ -18,8 +18,13 @@ pub fn parse_language_arg(raw: &str) -> Result<Language, AppError> {
         "go" | "golang" => Ok(Language::Go),
         "ts" | "typescript" | "js" | "javascript" => Ok(Language::TypeScript),
         "rs" | "rust" => Ok(Language::Rust),
+        "py" | "python" => Ok(Language::Python),
+        "java" => Ok(Language::Java),
+        "c" | "cpp" | "c++" | "cxx" => Ok(Language::Cpp),
         other => Err(AppError::usage(
-            format!("Unsupported language `{other}`. Expected one of: go, ts, rust."),
+            format!(
+                "Unsupported language `{other}`. Expected one of: go, ts, rust, python, java, c, cpp."
+            ),
             None,
         )),
     }
