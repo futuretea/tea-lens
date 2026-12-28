@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -13,6 +14,7 @@ use crate::lsp::backends::{
 };
 use crate::lsp::client::LspClient;
 use crate::protocol::{Language, WorkerSummary};
+use crate::workspace::{detect_file_language, is_ignored_crawl_dir, resolve_in_workspace};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct WorkerKey {
@@ -160,6 +162,52 @@ impl WorkerPool {
 
         self.workers.lock().await.insert(key, Arc::clone(&worker));
         Ok(Some(worker))
+    }
+
+    /// Pre-warm a worker for `(lang_root, language)`. For `clangd`, opens one confined C/C++
+    /// translation unit on cold start so `--background-index` begins indexing immediately.
+    pub async fn warm_worker(
+        &self,
+        workspace_root: &Path,
+        lang_root: &Path,
+        language: Language,
+        allow_workspace_bins: bool,
+    ) -> Result<Option<String>, AppError> {
+        let Some(worker) = self
+            .get_or_start(workspace_root, lang_root, language, allow_workspace_bins)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let (backend_name, needs_clangd_seed) = {
+            let guard = worker.lock().await;
+            let name = guard.backend_name.clone();
+            let needs = name == "clangd" && guard.sync.opened_count() == 0;
+            (name, needs)
+        };
+        if needs_clangd_seed {
+            let ws_owned = workspace_root.to_path_buf();
+            let root_owned = lang_root.to_path_buf();
+            let seed = tokio::task::spawn_blocking(move || {
+                find_clangd_warmup_seed(&ws_owned, &root_owned)
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(seed) = seed
+                && let Some(seed_lang) = detect_file_language(&seed)
+            {
+                let mut guard = worker.lock().await;
+                if guard.sync.opened_count() == 0 {
+                    let client = Arc::clone(&guard.client);
+                    let _ = guard
+                        .sync
+                        .sync_files(&client, lang_root, seed_lang, &[seed])
+                        .await;
+                }
+            }
+        }
+        Ok(Some(backend_name))
     }
 
     /// Synchronize disk files with the worker; if a manifest/bulk change triggers reload,
@@ -341,5 +389,131 @@ impl WorkerPool {
         if let Some(w) = evicted {
             w.lock().await.client.shutdown_graceful().await;
         }
+    }
+}
+
+const MAX_COMPILE_COMMANDS_BYTES: u64 = 16 * 1024 * 1024;
+
+fn read_confined_regular_bounded(workspace_root: &Path, path: &Path, cap: u64) -> Option<String> {
+    let confined = resolve_in_workspace(workspace_root, path, false).ok()?;
+    let meta = std::fs::metadata(&confined).ok()?;
+    if !meta.is_file() || meta.len() > cap {
+        return None;
+    }
+    let file = std::fs::File::open(&confined).ok()?;
+    let mut buf = Vec::new();
+    file.take(cap + 1).read_to_end(&mut buf).ok()?;
+    if (buf.len() as u64) > cap {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
+fn is_cpp_source_seed(path: &Path) -> bool {
+    path.is_file() && detect_file_language(path).is_some_and(|l| l.worker_group() == Language::Cpp)
+}
+
+fn find_clangd_warmup_seed(workspace_root: &Path, lang_root: &Path) -> Option<PathBuf> {
+    for cc_path in [
+        lang_root.join("compile_commands.json"),
+        lang_root.join("build").join("compile_commands.json"),
+    ] {
+        if let Some(raw) =
+            read_confined_regular_bounded(workspace_root, &cc_path, MAX_COMPILE_COMMANDS_BYTES)
+            && let Ok(entries) = serde_json::from_str::<Vec<serde_json::Value>>(&raw)
+        {
+            for entry in entries.iter().take(16) {
+                let Some(file_str) = entry.get("file").and_then(serde_json::Value::as_str) else {
+                    continue;
+                };
+                let candidate = Path::new(file_str);
+                let full = if candidate.is_absolute() {
+                    candidate.to_path_buf()
+                } else if let Some(dir) = entry.get("directory").and_then(serde_json::Value::as_str)
+                {
+                    Path::new(dir).join(candidate)
+                } else {
+                    lang_root.join(candidate)
+                };
+                if let Ok(confined) = resolve_in_workspace(workspace_root, &full, false)
+                    && is_cpp_source_seed(&confined)
+                {
+                    return Some(confined);
+                }
+            }
+        }
+    }
+
+    let walker = ignore::WalkBuilder::new(lang_root)
+        .hidden(true)
+        .git_ignore(true)
+        .max_depth(Some(4))
+        .filter_entry(|e| !is_ignored_crawl_dir(&e.file_name().to_string_lossy()))
+        .build();
+    for entry in walker.flatten() {
+        let p = entry.path();
+        if p.is_file()
+            && p.extension().and_then(|s| s.to_str()).is_some_and(|e| {
+                matches!(e.to_ascii_lowercase().as_str(), "cpp" | "cc" | "cxx" | "c")
+            })
+            && let Ok(confined) = resolve_in_workspace(workspace_root, p, false)
+            && is_cpp_source_seed(&confined)
+        {
+            return Some(confined);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn clangd_warmup_seed_confines_compile_commands_and_filters_non_cpp_entries() {
+        let ws = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let ws_root = crate::workspace::resolve_workspace_root(ws.path()).unwrap();
+        let outside_cc = outside.path().join("evil_cc.json");
+        let outside_cpp = outside.path().join("outside.cpp");
+        std::fs::write(&outside_cpp, "int x() { return 1; }\n").unwrap();
+        std::fs::write(
+            &outside_cc,
+            format!(
+                r#"[{{"directory":"{}","file":"{}"}}]"#,
+                outside.path().display(),
+                outside_cpp.display()
+            ),
+        )
+        .unwrap();
+
+        let in_ws_cpp = ws_root.join("main.cpp");
+        let in_ws_py = ws_root.join("helper.py");
+        std::fs::write(&in_ws_cpp, "int main() { return 0; }\n").unwrap();
+        std::fs::write(&in_ws_py, "def helper(): pass\n").unwrap();
+
+        // 1. Escaping symlink compile_commands.json must be ignored (falls back to in-workspace C++).
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_cc, ws_root.join("compile_commands.json")).unwrap();
+            let seed = find_clangd_warmup_seed(&ws_root, &ws_root).unwrap();
+            assert_eq!(seed, in_ws_cpp);
+            std::fs::remove_file(ws_root.join("compile_commands.json")).unwrap();
+        }
+
+        // 2. Non-C/C++ and out-of-workspace entries inside compile_commands.json must be skipped.
+        std::fs::write(
+            ws_root.join("compile_commands.json"),
+            serde_json::json!([
+                {"directory": ws_root, "file": outside_cpp},
+                {"directory": ws_root, "file": in_ws_py},
+                {"directory": ws_root, "file": in_ws_cpp}
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        let seed = find_clangd_warmup_seed(&ws_root, &ws_root).unwrap();
+        assert_eq!(seed, in_ws_cpp);
     }
 }

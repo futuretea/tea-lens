@@ -97,7 +97,7 @@ async fn run_lsp_inspect(
         .await;
     let indexing = client.is_indexing().await;
 
-    let bundle = query_lsp_inspect(&client, workspace, &resolved, timeout).await?;
+    let bundle = query_lsp_inspect(&client, workspace, &resolved, &resolved_hit, timeout).await?;
     let (snip_path, snip_line) = resolve_snippet_target(workspace, &resolved, &bundle.definition);
     let snippet = extract_bounded_snippet(&snip_path, snip_line, context_lines);
 
@@ -162,10 +162,43 @@ struct LspInspectBundle {
     warnings: Vec<String>,
 }
 
+pub(crate) fn is_benign_implementation_error(err: &AppError) -> bool {
+    if err.category != "lsp_error" {
+        return false;
+    }
+    let lower = err.message.to_ascii_lowercase();
+    lower.contains("not a method")
+        || lower.contains("not an interface")
+        || lower.contains("not a type")
+        || lower.contains("does not implement")
+        || lower.contains("cannot implement")
+        || lower.contains("no implementations")
+        || lower.contains("method not found")
+        || lower.contains("(code -32601)")
+        || lower.contains("not supported")
+        || lower.contains("unsupported method")
+        || lower.contains("unsupported request")
+}
+
+pub(crate) fn filter_self_locations(
+    hits: Vec<LocationHit>,
+    self_a: &LocationHit,
+    self_b: Option<&LocationHit>,
+) -> Vec<LocationHit> {
+    hits.into_iter()
+        .filter(|h| {
+            let matches_a = h.file == self_a.file && h.line == self_a.line;
+            let matches_b = self_b.is_some_and(|b| h.file == b.file && h.line == b.line);
+            !matches_a && !matches_b
+        })
+        .collect()
+}
+
 async fn query_lsp_inspect(
     client: &crate::lsp::client::LspClient,
     workspace: &Path,
     resolved: &crate::syntax::ResolvedSymbolTarget,
+    resolved_hit: &LocationHit,
     timeout: Duration,
 ) -> Result<LspInspectBundle, AppError> {
     let uri = uri_from_path(&resolved.abs_path)?;
@@ -176,7 +209,7 @@ async fn query_lsp_inspect(
     let ref_params = json!({
         "textDocument": { "uri": uri },
         "position": { "line": resolved.line1 - 1, "character": resolved.col_utf16 },
-        "context": { "includeDeclaration": false }
+        "context": { "includeDeclaration": true }
     });
 
     let def_fut = client.request("textDocument/definition", pos_params.clone(), timeout);
@@ -195,12 +228,18 @@ async fn query_lsp_inspect(
         tokio::join!(def_fut, hover_fut, impl_fut, refs_fut);
 
     Ok(unpack_lsp_inspect(
-        workspace, def_res, hover_res, impl_res, refs_res,
+        workspace,
+        resolved_hit,
+        def_res,
+        hover_res,
+        impl_res,
+        refs_res,
     ))
 }
 
 fn unpack_lsp_inspect(
     workspace: &Path,
+    resolved_hit: &LocationHit,
     def_res: Result<Value, AppError>,
     hover_res: Result<Value, AppError>,
     impl_res: Result<Value, AppError>,
@@ -225,7 +264,12 @@ fn unpack_lsp_inspect(
         }
     };
     let all_impls = match impl_res {
-        Ok(val) => extract_locations(workspace, &val),
+        Ok(val) => filter_self_locations(
+            extract_locations(workspace, &val),
+            resolved_hit,
+            definition.as_ref(),
+        ),
+        Err(e) if is_benign_implementation_error(&e) => Vec::new(),
         Err(e) => {
             any_failed = true;
             warnings.push(format!("implementation lookup failed: {e}"));
@@ -238,7 +282,10 @@ fn unpack_lsp_inspect(
         .take(MAX_IMPLEMENTATIONS_SHOWN)
         .collect();
     let reference_count = match refs_res {
-        Ok(val) => val.as_array().map(Vec::len),
+        Ok(val) => {
+            let decl = definition.as_ref().unwrap_or(resolved_hit);
+            Some(count_filtered_references(workspace, &val, decl))
+        }
         Err(e) => {
             any_failed = true;
             warnings.push(format!("references lookup failed: {e}"));
@@ -306,6 +353,44 @@ fn build_l1_fallback_inspect(
     env
 }
 
+fn parse_raw_location(workspace: &Path, item: &Value) -> Option<(PathBuf, String, u32, u32)> {
+    let uri = item
+        .get("targetUri")
+        .or_else(|| item.get("uri"))
+        .and_then(Value::as_str)?;
+    let range = item
+        .get("targetSelectionRange")
+        .or_else(|| item.get("targetRange"))
+        .or_else(|| item.get("range"))?;
+    let abs_path = path_from_uri(uri)?;
+    let line1 = range.pointer("/start/line").and_then(Value::as_u64)? as u32 + 1;
+    let col1 = range.pointer("/start/character").and_then(Value::as_u64)? as u32 + 1;
+    let display_file = relative_display(workspace, &abs_path);
+    Some((abs_path, display_file, line1, col1))
+}
+
+fn count_filtered_references(workspace: &Path, value: &Value, decl: &LocationHit) -> usize {
+    let raw_list: Vec<&Value> = match value {
+        Value::Array(arr) => arr.iter().collect(),
+        Value::Object(_) => vec![value],
+        _ => return 0,
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut count = 0usize;
+    for item in raw_list {
+        let Some((_, file, line, col)) = parse_raw_location(workspace, item) else {
+            continue;
+        };
+        if !seen.insert((file.clone(), line, col)) {
+            continue;
+        }
+        if !(file == decl.file && line == decl.line) {
+            count += 1;
+        }
+    }
+    count
+}
+
 pub fn extract_locations(workspace: &Path, value: &Value) -> Vec<LocationHit> {
     let raw_list: Vec<&Value> = match value {
         Value::Array(arr) => arr.iter().collect(),
@@ -319,34 +404,10 @@ pub fn extract_locations(workspace: &Path, value: &Value) -> Vec<LocationHit> {
     let mut seen = std::collections::HashSet::new();
 
     for item in raw_list {
-        // Support both LSP `Location` (`uri`, `range`) and `LocationLink` (`targetUri`, `targetSelectionRange`/`targetRange`).
-        let uri = item
-            .get("targetUri")
-            .or_else(|| item.get("uri"))
-            .and_then(Value::as_str);
-        let range = item
-            .get("targetSelectionRange")
-            .or_else(|| item.get("targetRange"))
-            .or_else(|| item.get("range"));
-
-        let (Some(uri), Some(range)) = (uri, range) else {
+        let Some((abs_path, display_file, line1, col1)) = parse_raw_location(workspace, item)
+        else {
             continue;
         };
-        let Some(abs_path) = path_from_uri(uri) else {
-            continue;
-        };
-        let line0 = range
-            .pointer("/start/line")
-            .and_then(Value::as_u64)
-            .unwrap_or(0) as u32;
-        let col0 = range
-            .pointer("/start/character")
-            .and_then(Value::as_u64)
-            .unwrap_or(0) as u32;
-        let line1 = line0 + 1;
-        let col1 = col0 + 1;
-
-        let display_file = relative_display(workspace, &abs_path);
         if !seen.insert((display_file.clone(), line1, col1)) {
             continue;
         }

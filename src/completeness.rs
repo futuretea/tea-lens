@@ -7,7 +7,10 @@ use ignore::WalkBuilder;
 
 use crate::error::sanitize_inline;
 use crate::protocol::{CompletenessReport, Language, LocationHit};
-use crate::workspace::{MAX_SOURCE_FILE_BYTES, is_ignored_crawl_dir, relative_display};
+use crate::syntax::parser::collect_non_code_ranges;
+use crate::workspace::{
+    MAX_SOURCE_FILE_BYTES, detect_file_language, is_ignored_crawl_dir, relative_display,
+};
 
 const MAX_TEXTUAL_MATCHES: usize = 2_000;
 const SCAN_TIMEOUT: Duration = Duration::from_secs(3);
@@ -110,29 +113,61 @@ pub fn scan_textual_occurrences(
         let Ok(content) = fs::read_to_string(path) else {
             continue;
         };
+        if !content.contains(symbol) {
+            continue;
+        }
+        let file_lang = detect_file_language(path).unwrap_or(language);
         let rel = relative_display(workspace_root, path);
-        for (idx, line) in content.lines().enumerate() {
-            let matches = find_whole_word_matches(line, symbol);
-            if matches.is_empty() {
-                continue;
-            }
+        if scan_file_occurrences(file_lang, path, &rel, &content, symbol, &mut hits) {
+            limit_reached = true;
+            return (hits, limit_reached);
+        }
+    }
+
+    (hits, limit_reached)
+}
+
+fn scan_file_occurrences(
+    file_lang: Language,
+    path: &Path,
+    rel: &str,
+    content: &str,
+    symbol: &str,
+    hits: &mut Vec<TextualHit>,
+) -> bool {
+    let ignored = collect_non_code_ranges(file_lang, path, content);
+    let mut line_start_byte = 0usize;
+    for (idx, raw_line) in content.split_inclusive('\n').enumerate() {
+        let no_lf = raw_line.strip_suffix('\n').unwrap_or(raw_line);
+        let line = no_lf.strip_suffix('\r').unwrap_or(no_lf);
+        let matches = find_whole_word_matches(line, symbol);
+        if !matches.is_empty() {
             let preview = sanitize_inline(line);
             for start in matches {
+                let abs_start = line_start_byte + start;
+                let abs_end = abs_start + symbol.len();
+                if in_ignored_ranges(&ignored, abs_start, abs_end) {
+                    continue;
+                }
                 hits.push(TextualHit {
-                    rel_path: rel.clone(),
+                    rel_path: rel.to_string(),
                     line1: (idx + 1) as u32,
                     col1: (line[..start].chars().count() + 1) as u32,
                     preview: preview.clone(),
                 });
                 if hits.len() >= MAX_TEXTUAL_MATCHES {
-                    limit_reached = true;
-                    return (hits, limit_reached);
+                    return true;
                 }
             }
         }
+        line_start_byte += raw_line.len();
     }
+    false
+}
 
-    (hits, limit_reached)
+fn in_ignored_ranges(ranges: &[(usize, usize)], byte_start: usize, byte_end: usize) -> bool {
+    let idx = ranges.partition_point(|&(start, _)| start <= byte_start);
+    idx > 0 && byte_end <= ranges[idx - 1].1
 }
 
 /// Compare L3 semantic locations against whole-word textual hits (counting multiple occurrences
@@ -199,7 +234,7 @@ pub fn check_completeness(
 /// Format a concise warning string for uncovered textual occurrences.
 pub fn format_completeness_warning(symbol: &str, report: &CompletenessReport) -> String {
     format!(
-        "{} textual occurrence(s) of `{}` across {} file(s) were not in LSP results (comments/strings or incomplete index): {}",
+        "{} code occurrence(s) of `{}` across {} file(s) were not in LSP results (homonyms or incomplete index): {}",
         report.uncovered_count,
         symbol,
         report.uncovered_files,
@@ -254,5 +289,87 @@ mod tests {
     fn respects_unicode_identifier_boundaries() {
         assert!(find_whole_word_matches("let 中foo = 1;", "foo").is_empty());
         assert_eq!(find_whole_word_matches("let x = foo(foo);", "foo").len(), 2);
+    }
+
+    #[test]
+    fn skips_comments_and_plain_strings_while_catching_code_and_interpolations() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("store.go"),
+            "// InsertTx inserts a record.\nfunc InsertTx() {\n\t_ = \"InsertTx\"\n}\n",
+        )
+        .unwrap();
+        let go_covered = vec![LocationHit {
+            file: "store.go".into(),
+            line: 2,
+            col: 6,
+            container: None,
+            preview: String::new(),
+        }];
+        let go_out = check_completeness(dir.path(), Language::Go, "InsertTx", &go_covered);
+        assert!(
+            go_out.report.is_none(),
+            "Go doc comments and plain strings must not trigger false completeness warnings: {:?}",
+            go_out.report
+        );
+
+        fs::write(
+            dir.path().join("view.ts"),
+            "// renderBadge comment\nconst a = \"renderBadge\";\nconst b = `val=${renderBadge()}`;\n",
+        )
+        .unwrap();
+        let ts_out = check_completeness(dir.path(), Language::TypeScript, "renderBadge", &[]);
+        let rep = ts_out
+            .report
+            .expect("template interpolation `${renderBadge()}` MUST still be detected as code");
+        assert_eq!(rep.uncovered_count, 1);
+        assert_eq!(rep.samples, vec!["view.ts:3"]);
+
+        // Rust: doc comments, block comments, normal + raw strings ignored; code caught.
+        fs::write(
+            dir.path().join("lib.rs"),
+            "/// CredentialBackend doc\n/* CredentialBackend */\nconst A: &str = \"CredentialBackend\";\nconst B: &str = r#\"CredentialBackend\"#;\npub trait CredentialBackend {}\n",
+        )
+        .unwrap();
+        let rs_out = check_completeness(dir.path(), Language::Rust, "CredentialBackend", &[]);
+        let rs_rep = rs_out.report.expect("Rust trait decl must be detected");
+        assert_eq!(rs_rep.uncovered_count, 1);
+        assert_eq!(rs_rep.samples, vec!["lib.rs:5"]);
+
+        // Python: comments, docstrings, plain strings ignored; f-string `{...}` interpolation caught.
+        fs::write(
+            dir.path().join("app.py"),
+            "# compute_tax comment\n\"\"\"compute_tax docstring\"\"\"\na = \"compute_tax\"\nb = f\"tax={compute_tax(1)}\"\n",
+        )
+        .unwrap();
+        let py_out = check_completeness(dir.path(), Language::Python, "compute_tax", &[]);
+        let py_rep = py_out
+            .report
+            .expect("Python f-string `{compute_tax(1)}` MUST still be detected as code");
+        assert_eq!(py_rep.uncovered_count, 1);
+        assert_eq!(py_rep.samples, vec!["app.py:4"]);
+
+        // Java + C++: javadoc / comments / strings ignored; code & Java `\{...}` interpolation caught.
+        fs::write(
+            dir.path().join("Main.java"),
+            "/** Greeter doc */\nclass Main {\n  String s = \"Greeter\";\n  String t = STR.\"val=\\{Greeter.name()}\";\n  Greeter g;\n}\n",
+        )
+        .unwrap();
+        let java_out = check_completeness(dir.path(), Language::Java, "Greeter", &[]);
+        let java_rep = java_out
+            .report
+            .expect("Java string interpolation and field type must be detected");
+        assert_eq!(java_rep.uncovered_count, 2);
+        assert_eq!(java_rep.samples, vec!["Main.java:4", "Main.java:5"]);
+
+        fs::write(
+            dir.path().join("worker.cpp"),
+            "// Worker comment\n/* Worker */\nconst char* s = \"Worker\";\nstruct Worker {};\n",
+        )
+        .unwrap();
+        let cpp_out = check_completeness(dir.path(), Language::Cpp, "Worker", &[]);
+        let cpp_rep = cpp_out.report.expect("C++ struct decl must be detected");
+        assert_eq!(cpp_rep.uncovered_count, 1);
+        assert_eq!(cpp_rep.samples, vec!["worker.cpp:4"]);
     }
 }

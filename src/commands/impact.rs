@@ -5,7 +5,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::commands::inspect::extract_locations;
+use crate::commands::inspect::{
+    extract_locations, filter_self_locations, is_benign_implementation_error,
+};
 use crate::completeness::{
     check_completeness, format_completeness_warning, scan_textual_occurrences,
 };
@@ -123,7 +125,11 @@ async fn run_lsp_impact(
     };
 
     let (impl_hits, impl_failed) = match impl_res {
-        Ok(val) => (extract_locations(workspace, &val), false),
+        Ok(val) => (
+            filter_self_locations(extract_locations(workspace, &val), &resolved_hit, None),
+            false,
+        ),
+        Err(e) if is_benign_implementation_error(&e) => (Vec::new(), false),
         Err(e) => {
             warnings.push(format!("LSP implementation lookup failed: {e}"));
             (Vec::new(), true)
@@ -378,5 +384,54 @@ fn append_group(out: &mut String, label: &str, group: &ImpactGroup) {
             "    {}:{}{} — {}\n",
             hit.file, hit.line, ctx, hit.preview
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_benign_implementation_errors_and_filters_self_locations() {
+        let gopls_fn = AppError::daemon(
+            "lsp_error",
+            "LSP `gopls` failed `textDocument/implementation` (code 0): InsertMemoryTx is a function, not a method",
+            false,
+            None,
+        );
+        assert!(is_benign_implementation_error(&gopls_fn));
+
+        let rpc_not_found = AppError::daemon(
+            "lsp_error",
+            "LSP `custom` failed `textDocument/implementation` (code -32601): unknown",
+            false,
+            None,
+        );
+        assert!(is_benign_implementation_error(&rpc_not_found));
+
+        let broken_toolchain =
+            AppError::daemon("lsp_error", "unsupported Go version 1.15", false, None);
+        assert!(!is_benign_implementation_error(&broken_toolchain));
+
+        let timeout = AppError::daemon("lsp_timeout", "timed out", true, None);
+        assert!(!is_benign_implementation_error(&timeout));
+
+        let self_hit = LocationHit {
+            file: "src/format.ts".into(),
+            line: 203,
+            col: 17,
+            container: None,
+            preview: String::new(),
+        };
+        let other_hit = LocationHit {
+            file: "src/impl.ts".into(),
+            line: 10,
+            col: 5,
+            container: None,
+            preview: String::new(),
+        };
+        let filtered =
+            filter_self_locations(vec![self_hit.clone(), other_hit.clone()], &self_hit, None);
+        assert_eq!(filtered, vec![other_hit]);
     }
 }

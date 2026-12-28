@@ -1,6 +1,7 @@
 pub mod c_cpp;
 pub mod go;
 pub mod java;
+pub mod parser;
 pub mod python;
 pub mod query;
 pub mod rust;
@@ -8,12 +9,13 @@ pub mod typescript;
 
 use std::path::Path;
 
-use tree_sitter::{Node, Parser, Tree};
+use tree_sitter::Node;
 
 use crate::error::{AppError, sanitize_inline};
 use crate::protocol::{Language, OutlineItem};
 use crate::workspace::{line_text_1based, utf8_byte_to_utf16_col};
 
+pub use parser::{collect_non_code_ranges, parse_tree, ts_language_for};
 pub use query::{ResolvedSymbolTarget, SymbolQuery, parse_symbol_query, resolve_symbol_target};
 
 #[derive(Debug, Clone)]
@@ -31,45 +33,6 @@ pub struct ParsedFileInfo {
     pub total_lines: u32,
     pub symbols: Vec<ParsedSymbol>,
     pub local_imports: Vec<String>,
-}
-
-pub fn ts_language_for(lang: Language, path: &Path) -> tree_sitter::Language {
-    let ext = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    match lang {
-        Language::Go => tree_sitter_go::LANGUAGE.into(),
-        Language::Rust => tree_sitter_rust::LANGUAGE.into(),
-        Language::TypeScript => {
-            if ext == "tsx" {
-                tree_sitter_typescript::LANGUAGE_TSX.into()
-            } else {
-                tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into()
-            }
-        }
-        Language::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
-        Language::Python => tree_sitter_python::LANGUAGE.into(),
-        Language::Java => tree_sitter_java::LANGUAGE.into(),
-        Language::C => tree_sitter_c::LANGUAGE.into(),
-        Language::Cpp => tree_sitter_cpp::LANGUAGE.into(),
-    }
-}
-
-pub fn parse_tree(lang: Language, path: &Path, content: &str) -> Result<Tree, AppError> {
-    let mut parser = Parser::new();
-    parser
-        .set_language(&ts_language_for(lang, path))
-        .map_err(|e| {
-            AppError::backend(
-                format!("Failed to initialize tree-sitter parser: {e}"),
-                None,
-            )
-        })?;
-    parser
-        .parse(content, None)
-        .ok_or_else(|| AppError::backend("tree-sitter failed to parse source file", None))
 }
 
 pub fn analyze_file(

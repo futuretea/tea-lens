@@ -516,11 +516,10 @@ async fn dispatch_warm(
     for lang in langs {
         match state
             .pool
-            .get_or_start(&root, &root, lang, allow_workspace_bins)
+            .warm_worker(&root, &root, lang, allow_workspace_bins)
             .await?
         {
-            Some(w) => {
-                let backend = w.lock().await.backend_name.clone();
+            Some(backend) => {
                 started.push(json!({ "language": lang.as_str(), "backend": backend }));
             }
             None => skipped.push(lang.as_str().to_string()),
