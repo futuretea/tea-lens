@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -14,7 +13,9 @@ use crate::lsp::backends::{
 };
 use crate::lsp::client::LspClient;
 use crate::protocol::{Language, WorkerSummary};
-use crate::workspace::{detect_file_language, is_ignored_crawl_dir, resolve_in_workspace};
+use crate::workspace::{
+    detect_file_language, is_ignored_crawl_dir, read_confined_bounded, resolve_in_workspace,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct WorkerKey {
@@ -394,21 +395,6 @@ impl WorkerPool {
 
 const MAX_COMPILE_COMMANDS_BYTES: u64 = 16 * 1024 * 1024;
 
-fn read_confined_regular_bounded(workspace_root: &Path, path: &Path, cap: u64) -> Option<String> {
-    let confined = resolve_in_workspace(workspace_root, path, false).ok()?;
-    let meta = std::fs::metadata(&confined).ok()?;
-    if !meta.is_file() || meta.len() > cap {
-        return None;
-    }
-    let file = std::fs::File::open(&confined).ok()?;
-    let mut buf = Vec::new();
-    file.take(cap + 1).read_to_end(&mut buf).ok()?;
-    if (buf.len() as u64) > cap {
-        return None;
-    }
-    String::from_utf8(buf).ok()
-}
-
 fn is_cpp_source_seed(path: &Path) -> bool {
     path.is_file() && detect_file_language(path).is_some_and(|l| l.worker_group() == Language::Cpp)
 }
@@ -418,8 +404,7 @@ fn find_clangd_warmup_seed(workspace_root: &Path, lang_root: &Path) -> Option<Pa
         lang_root.join("compile_commands.json"),
         lang_root.join("build").join("compile_commands.json"),
     ] {
-        if let Some(raw) =
-            read_confined_regular_bounded(workspace_root, &cc_path, MAX_COMPILE_COMMANDS_BYTES)
+        if let Ok(raw) = read_confined_bounded(workspace_root, &cc_path, MAX_COMPILE_COMMANDS_BYTES)
             && let Ok(entries) = serde_json::from_str::<Vec<serde_json::Value>>(&raw)
         {
             for entry in entries.iter().take(16) {

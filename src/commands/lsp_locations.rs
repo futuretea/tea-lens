@@ -6,7 +6,7 @@ use serde_json::Value;
 use crate::error::{AppError, sanitize_inline};
 use crate::protocol::LocationHit;
 use crate::syntax::{analyze_file, enclosing_symbol_at_line};
-use crate::workspace::{line_text_1based, path_from_uri, read_source_bounded, relative_display};
+use crate::workspace::{line_text_1based, path_from_uri, read_confined_source, relative_display};
 
 pub(crate) fn is_benign_implementation_error(err: &AppError) -> bool {
     if err.category != "lsp_error" {
@@ -104,13 +104,17 @@ pub fn extract_locations(workspace: &Path, value: &Value) -> Vec<LocationHit> {
 
         let content = file_cache
             .entry(abs_path.clone())
-            .or_insert_with(|| read_source_bounded(&abs_path).unwrap_or_default());
+            .or_insert_with(|| read_confined_source(workspace, &abs_path).unwrap_or_default());
         let preview = line_text_1based(content, line1)
             .map(sanitize_inline)
             .unwrap_or_default();
-        let container = crate::workspace::detect_file_language(&abs_path)
-            .and_then(|l| analyze_file(l, &abs_path, content).ok())
-            .and_then(|info| enclosing_symbol_at_line(&info, line1));
+        let container = if content.is_empty() {
+            None
+        } else {
+            crate::workspace::detect_file_language(&abs_path)
+                .and_then(|l| analyze_file(l, &abs_path, content).ok())
+                .and_then(|info| enclosing_symbol_at_line(&info, line1))
+        };
 
         hits.push(LocationHit {
             file: display_file,

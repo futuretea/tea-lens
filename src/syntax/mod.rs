@@ -1,10 +1,12 @@
 pub mod c_cpp;
+pub mod classify;
 pub mod go;
 pub mod java;
 pub mod parser;
 pub mod python;
 pub mod query;
 pub mod rust;
+pub mod test_context;
 pub mod typescript;
 
 use std::path::Path;
@@ -15,6 +17,9 @@ use crate::error::{AppError, sanitize_inline};
 use crate::protocol::{Language, OutlineItem};
 use crate::workspace::{line_text_1based, utf8_byte_to_utf16_col};
 
+pub use classify::{
+    ReferenceKind, classify_reference_in_tree, fallback_kind, parse_for_classification,
+};
 pub use parser::{collect_non_code_ranges, parse_tree, ts_language_for};
 pub use query::{ResolvedSymbolTarget, SymbolQuery, parse_symbol_query, resolve_symbol_target};
 

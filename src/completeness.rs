@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -9,7 +8,8 @@ use crate::error::sanitize_inline;
 use crate::protocol::{CompletenessReport, Language, LocationHit};
 use crate::syntax::parser::collect_non_code_ranges;
 use crate::workspace::{
-    MAX_SOURCE_FILE_BYTES, detect_file_language, is_ignored_crawl_dir, relative_display,
+    detect_file_language, is_ignored_crawl_dir, read_confined_source, read_source_bounded,
+    relative_display, utf8_byte_to_utf16_col,
 };
 
 const MAX_TEXTUAL_MATCHES: usize = 2_000;
@@ -121,13 +121,15 @@ pub fn scan_textual_occurrences(
         {
             continue;
         }
-        let Ok(meta) = fs::metadata(path) else {
-            continue;
-        };
-        if meta.len() > MAX_SOURCE_FILE_BYTES {
-            continue;
-        }
-        let Ok(content) = fs::read_to_string(path) else {
+        // WalkBuilder does not follow symlinks; skip per-file canonicalize on regular non-symlink
+        // entries inside workspace_root while still confining symlinked entries.
+        let read_res =
+            if !entry.path_is_symlink() && entry.file_type().is_some_and(|ft| ft.is_file()) {
+                read_source_bounded(path)
+            } else {
+                read_confined_source(workspace_root, path)
+            };
+        let Ok(content) = read_res else {
             continue;
         };
         if !content.contains(symbol) {
@@ -171,7 +173,7 @@ fn scan_file_occurrences(
                 hits.push(TextualHit {
                     rel_path: rel.to_string(),
                     line1: (idx + 1) as u32,
-                    col1: (line[..start].chars().count() + 1) as u32,
+                    col1: utf8_byte_to_utf16_col(line, start) + 1,
                     preview: preview.clone(),
                 });
                 if hits.len() >= MAX_TEXTUAL_MATCHES {
@@ -295,6 +297,7 @@ pub fn format_completeness_warning_with_scope(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use tempfile::tempdir;
 
     #[test]

@@ -1,9 +1,10 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use tree_sitter::Tree;
 
 use crate::commands::lsp_locations::{
     extract_locations, filter_self_locations, is_benign_implementation_error,
@@ -13,10 +14,16 @@ use crate::completeness::{
 };
 use crate::daemon::pool::WorkerPool;
 use crate::error::{AppError, sanitize_inline};
-use crate::protocol::{Confidence, ImpactData, ImpactGroup, LocationHit, ResponseEnvelope};
-use crate::syntax::resolve_symbol_target;
+use crate::protocol::{
+    Confidence, ImpactData, ImpactGroup, Language, LocationHit, ResponseEnvelope,
+};
+use crate::syntax::{
+    ReferenceKind, classify_reference_in_tree, fallback_kind, parse_for_classification,
+    resolve_symbol_target,
+};
 use crate::workspace::{
-    is_test_file, resolve_language_root, resolve_workspace_root, uri_from_path,
+    detect_file_language, read_source_bounded, resolve_in_workspace, resolve_language_root,
+    resolve_workspace_root, uri_from_path,
 };
 
 pub async fn execute_impact(
@@ -217,8 +224,12 @@ fn assemble_lsp_impact(
         ));
     }
 
-    let (callers, tests) = partition_callers_and_tests(&resolved_hit, &impl_hits, ref_hits);
-    let total_hits = impl_hits.len() + callers.len() + tests.len();
+    let grouped = partition_references(workspace, &resolved_hit, &impl_hits, ref_hits);
+    let total_hits = impl_hits.len()
+        + grouped.callers.len()
+        + grouped.tests.len()
+        + grouped.imports.len()
+        + grouped.references.len();
     let confidence = if indexing {
         warnings.push("LSP server is still indexing; impact list may be incomplete.".into());
         Confidence::Warming
@@ -238,8 +249,10 @@ fn assemble_lsp_impact(
             resolved_at: resolved_hit,
             total_hits,
             implementations: build_group(impl_hits, cap),
-            callers: build_group(callers, cap),
-            tests: build_group(tests, cap),
+            callers: build_group(grouped.callers, cap),
+            tests: build_group(grouped.tests, cap),
+            imports: build_group(grouped.imports, cap),
+            references: build_group(grouped.references, cap),
             completeness: comp_outcome.report,
         },
     );
@@ -267,28 +280,73 @@ fn dedup_covered_hits(
     out
 }
 
-fn partition_callers_and_tests(
+#[derive(Default)]
+struct PartitionedReferences {
+    callers: Vec<LocationHit>,
+    tests: Vec<LocationHit>,
+    imports: Vec<LocationHit>,
+    references: Vec<LocationHit>,
+}
+
+struct CachedAst {
+    lang: Language,
+    content: String,
+    tree: Tree,
+}
+
+fn classify_hit_cached(
+    workspace: &Path,
+    cache: &mut HashMap<String, Option<CachedAst>>,
+    hit: &LocationHit,
+) -> ReferenceKind {
+    let entry = cache.entry(hit.file.clone()).or_insert_with(|| {
+        let abs = resolve_in_workspace(workspace, Path::new(&hit.file), false).ok()?;
+        let lang = detect_file_language(&abs)?;
+        let content = read_source_bounded(&abs).ok()?;
+        let tree = parse_for_classification(lang, &abs, &content)?;
+        Some(CachedAst {
+            lang,
+            content,
+            tree,
+        })
+    });
+    match entry {
+        Some(ast) => classify_reference_in_tree(
+            ast.lang,
+            &hit.file,
+            &ast.content,
+            &ast.tree,
+            hit.line,
+            hit.col,
+        ),
+        None => fallback_kind(&hit.file),
+    }
+}
+
+fn partition_references(
+    workspace: &Path,
     resolved_hit: &LocationHit,
     impl_hits: &[LocationHit],
     ref_hits: Vec<LocationHit>,
-) -> (Vec<LocationHit>, Vec<LocationHit>) {
+) -> PartitionedReferences {
     let impl_set: HashSet<(String, u32)> =
         impl_hits.iter().map(|h| (h.file.clone(), h.line)).collect();
-    let mut callers = Vec::new();
-    let mut tests = Vec::new();
+    let mut cache: HashMap<String, Option<CachedAst>> = HashMap::new();
+    let mut out = PartitionedReferences::default();
     for hit in ref_hits {
         if (hit.file == resolved_hit.file && hit.line == resolved_hit.line)
             || impl_set.contains(&(hit.file.clone(), hit.line))
         {
             continue;
         }
-        if is_test_file(&hit.file) {
-            tests.push(hit);
-        } else {
-            callers.push(hit);
+        match classify_hit_cached(workspace, &mut cache, &hit) {
+            ReferenceKind::Import => out.imports.push(hit),
+            ReferenceKind::Test => out.tests.push(hit),
+            ReferenceKind::Caller => out.callers.push(hit),
+            ReferenceKind::Reference => out.references.push(hit),
         }
     }
-    (callers, tests)
+    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -304,26 +362,21 @@ fn build_textual_impact(
     started: Instant,
 ) -> ResponseEnvelope<ImpactData> {
     let (hits, _) = scan_textual_occurrences(workspace, lang, symbol);
-    let mut callers = Vec::new();
-    let mut tests = Vec::new();
-    for h in hits {
-        if h.rel_path == resolved_hit.file && h.line1 == resolved_hit.line {
-            continue;
-        }
-        let loc = LocationHit {
+    let locs: Vec<LocationHit> = hits
+        .into_iter()
+        .map(|h| LocationHit {
             file: h.rel_path,
             line: h.line1,
             col: h.col1,
             container: None,
             preview: h.preview,
-        };
-        if is_test_file(&loc.file) {
-            tests.push(loc);
-        } else {
-            callers.push(loc);
-        }
-    }
-    let total_hits = callers.len() + tests.len();
+        })
+        .collect();
+    let grouped = partition_references(workspace, &resolved_hit, &[], locs);
+    let total_hits = grouped.callers.len()
+        + grouped.tests.len()
+        + grouped.imports.len()
+        + grouped.references.len();
     let mut env = ResponseEnvelope::new(
         "impact",
         workspace.display().to_string(),
@@ -334,8 +387,10 @@ fn build_textual_impact(
             resolved_at: resolved_hit,
             total_hits,
             implementations: build_group(Vec::new(), cap),
-            callers: build_group(callers, cap),
-            tests: build_group(tests, cap),
+            callers: build_group(grouped.callers, cap),
+            tests: build_group(grouped.tests, cap),
+            imports: build_group(grouped.imports, cap),
+            references: build_group(grouped.references, cap),
             completeness: None,
         },
     );
@@ -370,6 +425,8 @@ pub fn format_impact_human(env: &ResponseEnvelope<ImpactData>) -> String {
     append_group(&mut out, "implementations", &d.implementations);
     append_group(&mut out, "callers", &d.callers);
     append_group(&mut out, "tests", &d.tests);
+    append_group(&mut out, "imports", &d.imports);
+    append_group(&mut out, "references", &d.references);
     for w in &env.warnings {
         out.push_str(&format!("  warning: {}\n", sanitize_inline(w)));
     }
@@ -444,5 +501,27 @@ mod tests {
         let filtered =
             filter_self_locations(vec![self_hit.clone(), other_hit.clone()], &self_hit, None);
         assert_eq!(filtered, vec![other_hit]);
+    }
+
+    #[test]
+    fn classify_hit_cached_confines_paths_inside_workspace() {
+        let ws = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_file = outside.path().join("ext.rs");
+        std::fs::write(&outside_file, "fn main() { foo(); }\n").unwrap();
+
+        let mut cache = HashMap::new();
+        let external_hit = LocationHit {
+            file: outside_file.display().to_string(),
+            line: 1,
+            col: 13,
+            container: None,
+            preview: "fn main() { foo(); }".into(),
+        };
+        assert_eq!(
+            classify_hit_cached(ws.path(), &mut cache, &external_hit),
+            ReferenceKind::Reference,
+            "out-of-workspace files must never be read/parsed; must degrade via fallback_kind"
+        );
     }
 }

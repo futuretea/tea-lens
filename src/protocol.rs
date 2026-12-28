@@ -232,7 +232,7 @@ pub struct InspectData {
     pub reference_count: Option<usize>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ImpactGroup {
     pub total: usize,
     pub truncated: bool,
@@ -247,6 +247,10 @@ pub struct ImpactData {
     pub implementations: ImpactGroup,
     pub callers: ImpactGroup,
     pub tests: ImpactGroup,
+    #[serde(default)]
+    pub imports: ImpactGroup,
+    #[serde(default)]
+    pub references: ImpactGroup,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub completeness: Option<CompletenessReport>,
 }

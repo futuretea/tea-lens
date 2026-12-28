@@ -13,7 +13,8 @@ use crate::error::{AppError, sanitize_inline, sanitize_line_preserve_indent};
 use crate::protocol::{Confidence, InspectData, LocationHit, ResponseEnvelope};
 use crate::syntax::{analyze_file, resolve_symbol_target};
 use crate::workspace::{
-    read_source_bounded, resolve_language_root, resolve_workspace_root, uri_from_path,
+    read_confined_source, read_source_bounded, resolve_language_root, resolve_workspace_root,
+    uri_from_path,
 };
 
 const MAX_SNIPPET_LINES: usize = 30;
@@ -103,7 +104,7 @@ async fn run_lsp_inspect(
     let bundle = query_lsp_inspect(&client, workspace, &resolved, &resolved_hit, timeout).await?;
     let indexing = indexing || client.is_indexing().await;
     let (snip_path, snip_line) = resolve_snippet_target(workspace, &resolved, &bundle.definition);
-    let snippet = extract_bounded_snippet(&snip_path, snip_line, context_lines);
+    let snippet = extract_bounded_snippet(workspace, &snip_path, snip_line, context_lines);
 
     let mut warnings: Vec<String> = bundle
         .warnings
@@ -319,7 +320,7 @@ fn build_l1_fallback_inspect(
                 .map(|s| (Some(s.item.signature), s.item.doc))
         })
         .unwrap_or((None, None));
-    let snippet = extract_bounded_snippet(abs_path, resolved_at.line, context_lines);
+    let snippet = extract_bounded_snippet(workspace, abs_path, resolved_at.line, context_lines);
 
     let mut env = ResponseEnvelope::new(
         "inspect",
@@ -438,8 +439,13 @@ fn pick_hover_signature(leading_blocks: &[String]) -> Option<String> {
     leading_blocks.first().cloned()
 }
 
-fn extract_bounded_snippet(path: &Path, start_line: u32, context_lines: usize) -> Option<String> {
-    let content = read_source_bounded(path).ok()?;
+fn extract_bounded_snippet(
+    workspace: &Path,
+    path: &Path,
+    start_line: u32,
+    context_lines: usize,
+) -> Option<String> {
+    let content = read_confined_source(workspace, path).ok()?;
     let lines: Vec<&str> = content.lines().collect();
     if lines.is_empty() || start_line == 0 {
         return None;

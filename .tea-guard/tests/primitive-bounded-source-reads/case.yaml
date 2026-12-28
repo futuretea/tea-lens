@@ -1,0 +1,5 @@
+rule: pattern/bounded-source-reads
+fail_expect:
+  - file: src/bad.rs
+    line: 2
+    severity: error

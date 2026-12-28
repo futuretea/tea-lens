@@ -69,11 +69,11 @@ pub enum Command {
         timeout_ms: u64,
     },
 
-    /// Grouped blast-radius impact analysis (implementations, callers, tests) with completeness cross-check.
+    /// Grouped blast-radius impact analysis (implementations, callers, tests, imports, references) with completeness cross-check.
     Impact {
         /// Symbol target (`file[:line]::[Container.]Symbol[#N]` or unambiguous bare `Symbol`).
         target: String,
-        /// Maximum hits shown per group (`implementations`, `callers`, `tests`).
+        /// Maximum hits shown per group (`implementations`, `callers`, `tests`, `imports`, `references`).
         #[arg(long, default_value_t = 30)]
         limit: usize,
         /// L3 query timeout in milliseconds.

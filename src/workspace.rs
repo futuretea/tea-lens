@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use sha2::{Digest, Sha256};
@@ -129,7 +130,7 @@ pub fn resolve_language_root(workspace_root: &Path, file: &Path, lang: Language)
 }
 
 fn cargo_toml_is_workspace(path: &Path) -> bool {
-    fs::read_to_string(path)
+    read_regular_bounded(path, MAX_SOURCE_FILE_BYTES)
         .map(|s| s.lines().any(|l| l.trim() == "[workspace]"))
         .unwrap_or(false)
 }
@@ -318,32 +319,72 @@ pub fn detect_file_language(path: &Path) -> Option<Language> {
     Language::from_extension(ext)
 }
 
-pub fn read_source_bounded(path: &Path) -> Result<String, AppError> {
+fn not_regular_err(path: &Path) -> AppError {
+    AppError::usage(
+        format!("Expected a regular file: `{}`", path.display()),
+        None,
+    )
+}
+
+fn read_regular_bounded(path: &Path, max_bytes: u64) -> Result<String, AppError> {
     let meta = fs::metadata(path)
         .map_err(|e| AppError::not_found(format!("Cannot stat `{}`: {e}", path.display()), None))?;
     if !meta.is_file() {
-        return Err(AppError::usage(
-            format!("Expected a regular file: `{}`", path.display()),
-            None,
-        ));
+        return Err(not_regular_err(path));
     }
-    if meta.len() > MAX_SOURCE_FILE_BYTES {
+    if meta.len() > max_bytes {
         return Err(AppError::refused(
             format!(
-                "File `{}` exceeds {} byte safety cap ({} bytes)",
+                "File `{}` exceeds {max_bytes} byte cap ({} bytes)",
                 path.display(),
-                MAX_SOURCE_FILE_BYTES,
                 meta.len()
             ),
             None,
         ));
     }
-    fs::read_to_string(path).map_err(|e| {
-        AppError::backend(
-            format!("Failed to read UTF-8 file `{}`: {e}", path.display()),
+    let file = fs::File::open(path).map_err(|e| {
+        AppError::backend(format!("Failed to open `{}`: {e}", path.display()), None)
+    })?;
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return Err(not_regular_err(path));
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| {
+            AppError::backend(format!("Failed to read `{}`: {e}", path.display()), None)
+        })?;
+    if (buf.len() as u64) > max_bytes {
+        return Err(AppError::refused(
+            format!(
+                "File `{}` exceeded {max_bytes} byte cap while reading",
+                path.display()
+            ),
             None,
-        )
-    })
+        ));
+    }
+    String::from_utf8(buf)
+        .map_err(|e| AppError::backend(format!("Invalid UTF-8 `{}`: {e}", path.display()), None))
+}
+
+pub fn read_source_bounded(path: &Path) -> Result<String, AppError> {
+    read_regular_bounded(path, MAX_SOURCE_FILE_BYTES)
+}
+
+/// Confine `raw_path` strictly inside `workspace_root` and read up to `max_bytes` from a regular
+/// UTF-8 file using `Read::take` (blocking workspace escapes, FIFOs/devices, and TOCTOU growth).
+pub fn read_confined_bounded(
+    workspace_root: &Path,
+    raw_path: &Path,
+    max_bytes: u64,
+) -> Result<String, AppError> {
+    let confined = resolve_in_workspace(workspace_root, raw_path, false)?;
+    read_regular_bounded(&confined, max_bytes)
+}
+
+/// Confine `raw_path` strictly inside `workspace_root` and read up to `MAX_SOURCE_FILE_BYTES`.
+pub fn read_confined_source(workspace_root: &Path, raw_path: &Path) -> Result<String, AppError> {
+    read_confined_bounded(workspace_root, raw_path, MAX_SOURCE_FILE_BYTES)
 }
 
 pub fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {

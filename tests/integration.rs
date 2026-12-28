@@ -155,9 +155,23 @@ fn test_inspect_and_impact_completeness_and_retry() {
         env_exact.run_json(fixture.path(), &["impact", "src/lib.rs::compute_score"]);
     assert_eq!(imp_code, 0, "impact failed: {impact}");
     assert_eq!(impact["confidence"], "exact");
-    assert!(impact["data"]["implementations"]["total"].as_u64().unwrap() >= 1);
-    assert!(impact["data"]["callers"]["total"].as_u64().unwrap() >= 1);
-    assert!(impact["data"]["tests"]["total"].as_u64().unwrap() >= 1);
+    let impls = impact["data"]["implementations"]["total"].as_u64().unwrap();
+    let callers = impact["data"]["callers"]["total"].as_u64().unwrap();
+    let tests_cnt = impact["data"]["tests"]["total"].as_u64().unwrap();
+    let imports_cnt = impact["data"]["imports"]["total"].as_u64().unwrap();
+    let refs_cnt = impact["data"]["references"]["total"].as_u64().unwrap();
+    assert!(impls >= 1);
+    assert!(callers >= 1);
+    assert!(tests_cnt >= 1);
+    assert!(
+        imports_cnt >= 1,
+        "use crate::compute_score should be classified as imports: {impact}"
+    );
+    assert_eq!(
+        impact["data"]["total_hits"].as_u64().unwrap(),
+        impls + callers + tests_cnt + imports_cnt + refs_cnt,
+        "total_hits must equal sum of all impact groups: {impact}"
+    );
 
     // 2. Incomplete index omitting caller.rs -> completeness cross-check MUST downgrade to `partial`!
     let env_partial = TestEnv::new(Some((
@@ -1517,6 +1531,114 @@ fn test_live_clangd_smoke() {
     assert_eq!(chk["backend"], "clangd");
 }
 
+fn test_impact_reference_classification_and_inline_rust_tests() {
+    let dir = tempfile::tempdir().expect("create classification fixture");
+    fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname = \"classify_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::create_dir_all(dir.path().join("src/commands")).unwrap();
+    fs::write(
+        dir.path().join("src/output.rs"),
+        r#"pub fn truncate_human(text: &str) -> String {
+    text.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checks_truncation() {
+        let a = truncate_human("hello");
+        assert_eq!(truncate_human(&a), "hello");
+    }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("src/commands/prompt.rs"),
+        r#"use crate::output::truncate_human;
+
+pub fn run(text: &str) {
+    println!("{}", truncate_human(text));
+    let _fn_ref: fn(&str) -> String = truncate_human;
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("src/commands/tool.rs"),
+        r#"use crate::output::truncate_human;
+
+pub fn list(a: &str, b: &str) {
+    println!("🚀 {}", truncate_human(a));
+    println!("{}", truncate_human(b));
+}
+"#,
+    )
+    .unwrap();
+
+    // 1. L3 (mock LSP) classification + strict conservation.
+    let env = TestEnv::new(Some(("TEA_LENS_RUST_LSP", mock_lsp_cmd("--mode=pull"))));
+    let (code, imp) = env.run_json(dir.path(), &["impact", "src/output.rs::truncate_human"]);
+    assert_eq!(code, 0, "impact failed: {imp}");
+    assert_eq!(imp["confidence"], "exact");
+    assert_eq!(imp["data"]["callers"]["total"], 3, "callers: {imp}");
+    assert_eq!(imp["data"]["tests"]["total"], 2, "inline cfg(test): {imp}");
+    assert_eq!(imp["data"]["imports"]["total"], 2, "use imports: {imp}");
+    assert_eq!(imp["data"]["references"]["total"], 1, "fn value ref: {imp}");
+    assert_eq!(imp["data"]["total_hits"], 8, "conservation: {imp}");
+
+    // 2. --format agent surfaces all groups cleanly.
+    let agent_out = env.run(
+        dir.path(),
+        &[
+            "impact",
+            "src/output.rs::truncate_human",
+            "--format",
+            "agent",
+        ],
+    );
+    assert_eq!(agent_out.status.code(), Some(0));
+    let agent_txt = String::from_utf8_lossy(&agent_out.stdout);
+    assert!(
+        agent_txt.contains("total=8 impls=0 callers=3 tests=2 imports=2 refs=1"),
+        "agent header mismatch:\n{agent_txt}"
+    );
+    assert!(
+        agent_txt.contains("imports (2):"),
+        "missing imports block:\n{agent_txt}"
+    );
+    assert!(
+        agent_txt.contains("refs (1):"),
+        "missing refs block:\n{agent_txt}"
+    );
+
+    // 3. L1 textual fallback (no LSP installed) also classifies accurately via Tree-sitter.
+    let env_l1 = TestEnv::new(Some(("TEA_LENS_RUST_LSP", "/nonexistent/fake-lsp".into())));
+    let (l1_code, l1_imp) =
+        env_l1.run_json(dir.path(), &["impact", "src/output.rs::truncate_human"]);
+    assert_eq!(l1_code, 0, "textual impact failed: {l1_imp}");
+    assert_eq!(l1_imp["confidence"], "textual");
+    assert_eq!(
+        l1_imp["data"]["callers"]["total"], 3,
+        "l1 callers: {l1_imp}"
+    );
+    assert_eq!(l1_imp["data"]["tests"]["total"], 2, "l1 tests: {l1_imp}");
+    assert_eq!(
+        l1_imp["data"]["imports"]["total"], 2,
+        "l1 imports: {l1_imp}"
+    );
+    assert_eq!(
+        l1_imp["data"]["references"]["total"], 1,
+        "l1 refs: {l1_imp}"
+    );
+    assert_eq!(l1_imp["data"]["total_hits"], 8);
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if let Some(stem) = Path::new(&args[0]).file_stem().and_then(|s| s.to_str()) {
@@ -1584,6 +1706,10 @@ fn main() {
         (
             "java_and_c_cpp_l1_l3_and_worker_sharing",
             test_java_and_c_cpp_l1_l3_and_worker_sharing,
+        ),
+        (
+            "impact_reference_classification_and_inline_rust_tests",
+            test_impact_reference_classification_and_inline_rust_tests,
         ),
         ("live_clangd_smoke", test_live_clangd_smoke),
         ("live_rust_analyzer_smoke", test_live_rust_analyzer_smoke),

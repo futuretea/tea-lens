@@ -93,6 +93,13 @@ primitives:
     message: "Direct canonicalize is forbidden outside src/workspace.rs"
     why: "Path canonicalization must go through src/workspace.rs so workspace confinement and ancestor symlink checks stay centralized."
     hint: "Use crate::workspace::{resolve_workspace_root, resolve_in_workspace, canonicalize_existing_path}."
+  - name: bounded-source-reads
+    entry: "src/workspace.rs"
+    scope: ["src/**"]
+    forbid_pattern: '\bfs::read_to_string\s*\('
+    message: "Direct fs::read_to_string is forbidden outside src/workspace.rs"
+    why: "File reads must route through src/workspace.rs bounded/confined readers to enforce regular-file, Read::take size-cap, and workspace-confinement guarantees."
+    hint: "Use crate::workspace::{read_confined_source, read_confined_bounded, read_source_bounded}."
   - name: atomic-rename-writes
     entry: "src/commands/rename_apply.rs"
     scope: ["src/**"]

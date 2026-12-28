@@ -1,4 +1,4 @@
-use std::fs;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -203,11 +203,49 @@ pub async fn run_daemon_stop(cwd: &Path) -> Result<ResponseEnvelope<Value>, AppE
     Ok(env)
 }
 
+const MAX_DAEMON_LOG_TAIL_BYTES: u64 = 512 * 1024;
+
+fn read_log_tail_bounded(path: &Path, max_bytes: u64) -> String {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return String::new();
+    };
+    if !meta.is_file() {
+        return String::new();
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return String::new();
+    };
+    let Ok(fd_meta) = file.metadata() else {
+        return String::new();
+    };
+    if !fd_meta.is_file() {
+        return String::new();
+    }
+    let seek_pos = fd_meta.len().saturating_sub(max_bytes);
+    if seek_pos > 0 && file.seek(SeekFrom::Start(seek_pos)).is_err() {
+        return String::new();
+    }
+    let mut buf = Vec::new();
+    if file.take(max_bytes).read_to_end(&mut buf).is_err() {
+        return String::new();
+    }
+    let text = String::from_utf8_lossy(&buf);
+    if seek_pos > 0 {
+        // Drop the leading partial line cut mid-line by seeking past offset 0.
+        match text.find('\n') {
+            Some(idx) => text[idx + 1..].to_string(),
+            None => text.into_owned(),
+        }
+    } else {
+        text.into_owned()
+    }
+}
+
 pub fn run_daemon_logs(cwd: &Path, lines: usize) -> Result<ResponseEnvelope<Value>, AppError> {
     let started = Instant::now();
     let state_dir = resolve_state_dir();
     let log_path = daemon_log_path(&state_dir);
-    let content = fs::read_to_string(&log_path).unwrap_or_default();
+    let content = read_log_tail_bounded(&log_path, MAX_DAEMON_LOG_TAIL_BYTES);
     let all_lines: Vec<&str> = content.lines().collect();
     let start = all_lines.len().saturating_sub(lines.clamp(1, 500));
     let tail: Vec<String> = all_lines[start..]
@@ -251,4 +289,29 @@ pub fn format_daemon_status_human(env: &ResponseEnvelope<DaemonStatusData>) -> S
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_log_tail_bounded_handles_oversized_logs_and_drops_partial_first_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("daemon.log");
+        let mut body = String::new();
+        for i in 0..200 {
+            body.push_str(&format!("line-{i:04}: payload\n"));
+        }
+        std::fs::write(&log_path, &body).unwrap();
+
+        let tail = read_log_tail_bounded(&log_path, 128);
+        let lines: Vec<&str> = tail.lines().collect();
+        assert!(!lines.is_empty());
+        assert_eq!(lines.last().copied(), Some("line-0199: payload"));
+        assert!(
+            lines.iter().all(|l| l.starts_with("line-")),
+            "partial leading line after seek must be stripped: {lines:?}"
+        );
+    }
 }

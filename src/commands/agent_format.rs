@@ -110,17 +110,21 @@ fn push_impact_group(out: &mut String, label: &str, group: &ImpactGroup) {
 pub fn format_impact_agent(env: &ResponseEnvelope<ImpactData>) -> String {
     let d = &env.data;
     let mut out = format!(
-        "{} symbol={} total={} impls={} callers={} tests={}\n",
+        "{} symbol={} total={} impls={} callers={} tests={} imports={} refs={}\n",
         header("impact", env),
         sanitize_inline(&d.symbol),
         d.total_hits,
         d.implementations.total,
         d.callers.total,
-        d.tests.total
+        d.tests.total,
+        d.imports.total,
+        d.references.total
     );
     push_impact_group(&mut out, "impls", &d.implementations);
     push_impact_group(&mut out, "callers", &d.callers);
     push_impact_group(&mut out, "tests", &d.tests);
+    push_impact_group(&mut out, "imports", &d.imports);
+    push_impact_group(&mut out, "refs", &d.references);
     push_warnings(&mut out, &env.warnings);
     out
 }

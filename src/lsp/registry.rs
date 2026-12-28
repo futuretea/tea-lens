@@ -7,7 +7,7 @@ use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::Language;
-use crate::workspace::sha256_hex;
+use crate::workspace::{read_source_bounded, sha256_hex};
 
 /// Custom optional configuration (`$TEA_LENS_HOME/config.json`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -75,7 +75,7 @@ pub fn resolve_state_dir() -> PathBuf {
 
 pub fn load_config(state_dir: &Path) -> LensConfig {
     let path = state_dir.join("config.json");
-    fs::read_to_string(path)
+    read_source_bounded(&path)
         .ok()
         .and_then(|raw| serde_json::from_str::<LensConfig>(&raw).ok())
         .unwrap_or_default()
