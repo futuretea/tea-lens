@@ -49,6 +49,7 @@ pub struct CheckOptions {
     pub max_items: usize,
     pub session_id: Option<String>,
     pub quiet_when_clean: bool,
+    pub allow_workspace_bins: bool,
 }
 
 pub async fn execute_check(
@@ -59,7 +60,7 @@ pub async fn execute_check(
 ) -> Result<ResponseEnvelope<CheckData>, AppError> {
     let workspace = resolve_workspace_root(workspace_raw)?;
     if opts.workspace_mode {
-        return execute_workspace_check(&workspace, opts.wait_ms).await;
+        return execute_workspace_check(&workspace, opts.wait_ms, opts.allow_workspace_bins).await;
     }
 
     let started = Instant::now();
@@ -97,6 +98,7 @@ pub async fn execute_check(
             opts.delta,
             &session_id,
             wait_budget,
+            opts.allow_workspace_bins,
             &mut acc,
         )
         .await?;
@@ -174,12 +176,19 @@ async fn check_language_group(
     delta: bool,
     session_id: &str,
     wait_budget: Duration,
+    allow_workspace_bins: bool,
     acc: &mut CheckAccumulator,
 ) -> Result<(), AppError> {
     acc.langs_used.push(group_lang.as_str().to_string());
     let group_paths: Vec<PathBuf> = file_entries.iter().map(|(p, _)| p.clone()).collect();
     let Some((worker, changed_paths)) = pool
-        .sync_worker(lang_root, group_lang, &group_paths)
+        .sync_worker(
+            workspace,
+            lang_root,
+            group_lang,
+            &group_paths,
+            allow_workspace_bins,
+        )
         .await?
     else {
         acc.any_missing_backend = true;

@@ -3,18 +3,24 @@ use std::time::Instant;
 
 use crate::error::AppError;
 use crate::lsp::backends::{
-    detect_compiler_binary, detect_workspace_languages, install_hint_for, load_config,
-    resolve_backend, resolve_state_dir,
+    detect_compiler_binary_with_opts, detect_workspace_languages, install_hint_for, load_config,
+    resolve_backend_with_opts, resolve_state_dir,
 };
 use crate::protocol::{BackendHealth, Confidence, DoctorData, Language, ResponseEnvelope};
-use crate::workspace::resolve_workspace_root;
+use crate::workspace::{canonicalize_existing_path, resolve_workspace_root};
 
 pub fn run_doctor(
     cwd: &Path,
     daemon_running: bool,
+    allow_workspace_bins: bool,
 ) -> Result<ResponseEnvelope<DoctorData>, AppError> {
     let started = Instant::now();
     let workspace = resolve_workspace_root(cwd)?;
+    let cwd_canon = canonicalize_existing_path(cwd);
+    let lang_root = cwd_canon
+        .as_deref()
+        .filter(|p| p.starts_with(&workspace))
+        .unwrap_or(&workspace);
     let state_dir = resolve_state_dir();
     let config = load_config(&state_dir);
     let detected = detect_workspace_languages(&workspace);
@@ -22,8 +28,10 @@ pub fn run_doctor(
     let mut backends = Vec::new();
     for lang in [Language::Go, Language::TypeScript, Language::Rust] {
         let is_detected = detected.contains(&lang);
-        let resolved = resolve_backend(&workspace, lang, &config);
-        let compiler = detect_compiler_binary(&workspace, lang, &config);
+        let resolved =
+            resolve_backend_with_opts(&workspace, lang_root, lang, &config, allow_workspace_bins);
+        let compiler =
+            detect_compiler_binary_with_opts(&workspace, lang, &config, allow_workspace_bins);
         let status = if resolved.is_some() {
             "ready"
         } else if is_detected {

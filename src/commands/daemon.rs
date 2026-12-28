@@ -107,6 +107,7 @@ pub async fn run_daemon_status(cwd: &Path) -> Result<ResponseEnvelope<DaemonStat
 pub async fn run_daemon_warm(
     cwd: &Path,
     language: Option<Language>,
+    allow_workspace_bins: bool,
 ) -> Result<ResponseEnvelope<Value>, AppError> {
     let started = Instant::now();
     let state_dir = resolve_state_dir();
@@ -115,6 +116,7 @@ pub async fn run_daemon_warm(
         &DaemonRequest::Warm {
             workspace: cwd.display().to_string(),
             language,
+            allow_workspace_bins,
         },
         Duration::from_secs(30),
     )

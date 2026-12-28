@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use crate::commands::rename_apply::PreparedFileWrite;
 use crate::error::AppError;
 use crate::protocol::Language;
-use crate::workspace::{relative_display, sha256_bytes};
+use crate::workspace::{relative_display, sha256_bytes, strip_windows_verbatim};
 
 fn normalize_slash_path(p: &Path) -> String {
     p.to_string_lossy().replace('\\', "/")
@@ -91,7 +91,8 @@ pub fn find_forbidden_paths(
     let mut blocked = Vec::new();
     for w in writes {
         let rel = relative_display(workspace, &w.abs_path);
-        let abs_norm = normalize_slash_path(&w.abs_path);
+        let abs_stripped = strip_windows_verbatim(&w.abs_path);
+        let abs_norm = normalize_slash_path(&abs_stripped);
         let cwd_rel_match = cwd_root.is_some_and(|cwd| {
             w.abs_path
                 .strip_prefix(cwd)

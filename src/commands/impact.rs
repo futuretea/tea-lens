@@ -23,6 +23,7 @@ pub async fn execute_impact(
     target: &str,
     limit: usize,
     timeout_ms: u64,
+    allow_workspace_bins: bool,
 ) -> Result<ResponseEnvelope<ImpactData>, AppError> {
     let started = Instant::now();
     let workspace = resolve_workspace_root(workspace_raw)?;
@@ -40,9 +41,11 @@ pub async fn execute_impact(
 
     let worker_opt = pool
         .sync_worker(
+            &workspace,
             &lang_root,
             resolved.language,
             std::slice::from_ref(&resolved.abs_path),
+            allow_workspace_bins,
         )
         .await?;
     let Some((worker, _)) = worker_opt else {

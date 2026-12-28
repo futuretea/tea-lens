@@ -31,6 +31,7 @@ pub struct RenameOptions {
     pub timeout_ms: u64,
     pub forbid_globs: Vec<String>,
     pub expected_plan_hash: Option<String>,
+    pub allow_workspace_bins: bool,
 }
 
 struct RenamePlan {
@@ -60,7 +61,14 @@ pub async fn execute_rename(
 
     let lang_root = resolve_language_root(&workspace, &resolved.abs_path, resolved.language);
     let timeout = Duration::from_millis(opts.timeout_ms.clamp(500, 60_000));
-    let worker = require_rename_worker(pool, &lang_root, &resolved).await?;
+    let worker = require_rename_worker(
+        pool,
+        &workspace,
+        &lang_root,
+        &resolved,
+        opts.allow_workspace_bins,
+    )
+    .await?;
     let (client, backend_name) = {
         let g = worker.lock().await;
         (Arc::clone(&g.client), g.backend_name.clone())
@@ -166,14 +174,18 @@ async fn finalize_rename(
 
 async fn require_rename_worker(
     pool: &Arc<WorkerPool>,
+    workspace: &Path,
     lang_root: &Path,
     resolved: &ResolvedSymbolTarget,
+    allow_workspace_bins: bool,
 ) -> Result<Arc<tokio::sync::Mutex<ManagedWorker>>, AppError> {
     let worker_opt = pool
         .sync_worker(
+            workspace,
             lang_root,
             resolved.language,
             std::slice::from_ref(&resolved.abs_path),
+            allow_workspace_bins,
         )
         .await?;
     let Some((worker, _)) = worker_opt else {
@@ -457,7 +469,15 @@ async fn apply_rename_plan(
     }
     commit_writes_atomically(workspace, prepared_writes)?;
     let edited_paths: Vec<PathBuf> = prepared_writes.iter().map(|w| w.abs_path.clone()).collect();
-    let _ = pool.sync_worker(lang_root, language, &edited_paths).await;
+    let _ = pool
+        .sync_worker(
+            workspace,
+            lang_root,
+            language,
+            &edited_paths,
+            opts.allow_workspace_bins,
+        )
+        .await;
     let mut mutated: Vec<String> = prepared_writes
         .iter()
         .map(|w| relative_display(workspace, &w.abs_path))

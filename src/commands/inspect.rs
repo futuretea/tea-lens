@@ -22,6 +22,7 @@ pub async fn execute_inspect(
     target: &str,
     context_lines: usize,
     timeout_ms: u64,
+    allow_workspace_bins: bool,
 ) -> Result<ResponseEnvelope<InspectData>, AppError> {
     let started = Instant::now();
     let workspace = resolve_workspace_root(workspace_raw)?;
@@ -40,9 +41,11 @@ pub async fn execute_inspect(
     // Attempt L3 semantic lookup via daemon worker; cleanly degrade to L1 when no LSP binary is installed.
     let worker_opt = pool
         .sync_worker(
+            &workspace,
             &lang_root,
             resolved.language,
             std::slice::from_ref(&resolved.abs_path),
+            allow_workspace_bins,
         )
         .await?;
 

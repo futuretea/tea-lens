@@ -21,6 +21,10 @@ pub struct Cli {
     #[arg(short = 'C', long = "root", global = true)]
     pub root: Option<String>,
 
+    /// Opt in to searching `<workspace>/node_modules/.bin` for this invocation only (trusted repos).
+    #[arg(long, global = true)]
+    pub allow_workspace_bins: bool,
+
     #[command(subcommand)]
     pub command: Command,
 }

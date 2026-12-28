@@ -975,8 +975,157 @@ fn test_v02_sessions_quiet_endpoint_forbid_and_plan_hash() {
     assert!(mutated.iter().any(|v| v == "src/caller.rs"));
 }
 
+fn test_scoped_workspace_bins_isolation_and_revocation() {
+    let make_ts_ws = || {
+        let dir = tempfile::tempdir().expect("create ts workspace");
+        fs::write(dir.path().join("tsconfig.json"), "{}\n").unwrap();
+        fs::write(
+            dir.path().join("app.ts"),
+            "export function greetUser(name: string): string { return name; }\n",
+        )
+        .unwrap();
+        let bin_dir = dir.path().join("node_modules").join(".bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let exe_name = if cfg!(windows) { "tsgo.exe" } else { "tsgo" };
+        let dst = bin_dir.join(exe_name);
+        fs::copy(std::env::current_exe().unwrap(), &dst).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&dst).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&dst, perms).unwrap();
+        }
+        dir
+    };
+
+    let trusted_ws = make_ts_ws();
+    let untrusted_ws = make_ts_ws();
+    let empty_path_dir = tempfile::tempdir().unwrap();
+    let state_home = tempfile::tempdir().unwrap();
+
+    let run_with_empty_path = |cwd: &Path, args: &[&str]| -> (i32, Value) {
+        let out = Command::new(TEA_LENS_BIN)
+            .current_dir(cwd)
+            .args(args)
+            .arg("--json")
+            .env("TEA_LENS_HOME", state_home.path())
+            .env("PATH", empty_path_dir.path())
+            .env_remove("TEA_LENS_TS_LSP")
+            .env_remove("TEA_LENS_ALLOW_WORKSPACE_BINS")
+            .output()
+            .expect("spawn tea-lens");
+        let code = out.status.code().unwrap_or(-1);
+        let raw = if !out.stdout.is_empty() {
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        } else {
+            String::from_utf8_lossy(&out.stderr).into_owned()
+        };
+        let val: Value = serde_json::from_str(&raw).unwrap_or_else(|e| {
+            panic!("invalid JSON (exit {code}): {e}\n{raw}");
+        });
+        (code, val)
+    };
+
+    // 1. Doctor without `--allow-workspace-bins` does NOT see local node_modules/.bin/tsgo.
+    let (dc0, d0) = run_with_empty_path(trusted_ws.path(), &["doctor"]);
+    assert_eq!(dc0, 0);
+    let ts_b0 = d0["data"]["backends"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["language"] == "typescript")
+        .unwrap();
+    assert_eq!(ts_b0["status"], "missing_lsp_fallback_l1");
+
+    // 2. Doctor WITH `--allow-workspace-bins` resolves local node_modules/.bin/tsgo.
+    let (dc1, d1) = run_with_empty_path(trusted_ws.path(), &["--allow-workspace-bins", "doctor"]);
+    assert_eq!(dc1, 0);
+    let ts_b1 = d1["data"]["backends"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["language"] == "typescript")
+        .unwrap();
+    assert_eq!(ts_b1["status"], "ready");
+
+    // 3. Trusted workspace starts shared daemon and runs L3 inspect using its local tsgo.
+    let (tc, t_res) = run_with_empty_path(
+        trusted_ws.path(),
+        &["--allow-workspace-bins", "inspect", "app.ts::greetUser"],
+    );
+    assert_eq!(tc, 0, "trusted inspect failed: {t_res}");
+    assert_eq!(t_res["confidence"], "exact");
+    assert_eq!(t_res["backend"], "tsgo");
+
+    // 4. Untrusted workspace hitting the SAME warm daemon MUST NOT inherit workspace-bin permission.
+    let (uc, u_res) = run_with_empty_path(untrusted_ws.path(), &["inspect", "app.ts::greetUser"]);
+    assert_eq!(uc, 0, "untrusted inspect failed: {u_res}");
+    assert_eq!(
+        u_res["confidence"], "textual",
+        "untrusted workspace must NOT execute node_modules/.bin/tsgo: {u_res}"
+    );
+
+    // 5. Trust revocation: re-querying trusted_ws WITHOUT `--allow-workspace-bins` evicts the
+    // workspace-bin worker and degrades cleanly to L1 textual instead of reusing it.
+    let (rc, r_res) = run_with_empty_path(trusted_ws.path(), &["inspect", "app.ts::greetUser"]);
+    assert_eq!(rc, 0, "revoked inspect failed: {r_res}");
+    assert_eq!(
+        r_res["confidence"], "textual",
+        "revoked workspace must evict workspace-bin worker: {r_res}"
+    );
+
+    let _ = Command::new(TEA_LENS_BIN)
+        .args(["daemon", "stop"])
+        .env("TEA_LENS_HOME", state_home.path())
+        .output();
+
+    // 6. Cold-start with one-shot TEA_LENS_ALLOW_WORKSPACE_BINS=1 must work for trusted_ws AND
+    // must NOT leak workspace-bin trust into the autostarted shared daemon for untrusted_ws.
+    let env_cold_out = Command::new(TEA_LENS_BIN)
+        .current_dir(trusted_ws.path())
+        .args(["inspect", "app.ts::greetUser", "--json"])
+        .env("TEA_LENS_HOME", state_home.path())
+        .env("PATH", empty_path_dir.path())
+        .env("TEA_LENS_ALLOW_WORKSPACE_BINS", "1")
+        .env_remove("TEA_LENS_TS_LSP")
+        .output()
+        .expect("spawn tea-lens cold env");
+    assert_eq!(env_cold_out.status.code(), Some(0));
+    let env_cold_val: Value =
+        serde_json::from_slice(&env_cold_out.stdout).expect("parse cold env inspect");
+    assert_eq!(env_cold_val["confidence"], "exact");
+    assert_eq!(env_cold_val["backend"], "tsgo");
+
+    let (uc2, u_res2) = run_with_empty_path(untrusted_ws.path(), &["inspect", "app.ts::greetUser"]);
+    assert_eq!(uc2, 0);
+    assert_eq!(
+        u_res2["confidence"], "textual",
+        "cold-started daemon must NOT inherit TEA_LENS_ALLOW_WORKSPACE_BINS across workspaces: {u_res2}"
+    );
+
+    let _ = Command::new(TEA_LENS_BIN)
+        .args(["daemon", "stop"])
+        .env("TEA_LENS_HOME", state_home.path())
+        .output();
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if Path::new(&args[0])
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("tsgo"))
+    {
+        if args.iter().any(|a| a == "--version") {
+            println!("tsgo 0.0.1-mock");
+            return;
+        }
+        if args.iter().any(|a| a == "--lsp") {
+            common::mock_lsp::run_mock_lsp(&["--mode=pull".into()]);
+            return;
+        }
+    }
     if args.iter().any(|a| a == "--mock-lsp") {
         common::mock_lsp::run_mock_lsp(&args[1..]);
         return;
@@ -1012,6 +1161,10 @@ fn main() {
         (
             "v02_sessions_quiet_endpoint_forbid_and_plan_hash",
             test_v02_sessions_quiet_endpoint_forbid_and_plan_hash,
+        ),
+        (
+            "scoped_workspace_bins_isolation_and_revocation",
+            test_scoped_workspace_bins_isolation_and_revocation,
         ),
         ("live_rust_analyzer_smoke", test_live_rust_analyzer_smoke),
     ];

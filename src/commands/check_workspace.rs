@@ -9,7 +9,7 @@ use ignore::WalkBuilder;
 
 use crate::error::{AppError, sanitize_inline};
 use crate::lsp::backends::{
-    detect_compiler_binary, detect_workspace_languages, load_config, resolve_state_dir,
+    detect_compiler_binary_with_opts, detect_workspace_languages, load_config, resolve_state_dir,
 };
 use crate::protocol::{
     CheckData, CompilerCheckSection, Confidence, DiagnosticItem, Language, ResponseEnvelope,
@@ -24,6 +24,7 @@ const MAX_COMPILER_OUTPUT_BYTES: usize = 8 * 1024;
 pub async fn execute_workspace_check(
     workspace: &Path,
     wait_ms: u64,
+    allow_workspace_bins: bool,
 ) -> Result<ResponseEnvelope<CheckData>, AppError> {
     let started = Instant::now();
     let timeout = Duration::from_millis(wait_ms.clamp(5_000, 300_000));
@@ -39,9 +40,14 @@ pub async fn execute_workspace_check(
     let mut skipped_any = false;
 
     for lang in detected {
-        let Some((compiler, args, display_cmd)) =
-            resolve_compiler_plan(workspace, lang, &config, &mut warnings, &mut skipped_any)
-        else {
+        let Some((compiler, args, display_cmd)) = resolve_compiler_plan(
+            workspace,
+            lang,
+            &config,
+            allow_workspace_bins,
+            &mut warnings,
+            &mut skipped_any,
+        ) else {
             continue;
         };
         let ws = workspace.to_path_buf();
@@ -62,7 +68,26 @@ pub async fn execute_workspace_check(
         }
     }
     sections.sort_by(|a, b| a.language.cmp(&b.language));
+    Ok(build_workspace_check_envelope(
+        workspace,
+        sections,
+        error_count,
+        warning_count,
+        skipped_any,
+        warnings,
+        started,
+    ))
+}
 
+fn build_workspace_check_envelope(
+    workspace: &Path,
+    sections: Vec<CompilerCheckSection>,
+    error_count: usize,
+    warning_count: usize,
+    skipped_any: bool,
+    warnings: Vec<String>,
+    started: Instant,
+) -> ResponseEnvelope<CheckData> {
     let confidence = if sections.is_empty() {
         Confidence::Textual
     } else if skipped_any {
@@ -70,7 +95,6 @@ pub async fn execute_workspace_check(
     } else {
         Confidence::Exact
     };
-
     let mut env = ResponseEnvelope::new(
         "check",
         workspace.display().to_string(),
@@ -96,7 +120,7 @@ pub async fn execute_workspace_check(
     );
     env.backend = Some("native-compiler".into());
     env.warnings = warnings;
-    Ok(env)
+    env
 }
 
 fn empty_workspace_check_response(
@@ -134,10 +158,13 @@ fn resolve_compiler_plan(
     workspace: &Path,
     lang: Language,
     config: &crate::lsp::backends::LensConfig,
+    allow_workspace_bins: bool,
     warnings: &mut Vec<String>,
     skipped_any: &mut bool,
 ) -> Option<(PathBuf, Vec<String>, String)> {
-    let Some(compiler) = detect_compiler_binary(workspace, lang, config) else {
+    let Some(compiler) =
+        detect_compiler_binary_with_opts(workspace, lang, config, allow_workspace_bins)
+    else {
         *skipped_any = true;
         warnings.push(format!(
             "Native compiler for {} not found on PATH.",

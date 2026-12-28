@@ -8,7 +8,8 @@ use tokio::sync::Mutex;
 use crate::daemon::sync::{DiskSyncState, SyncOutcome};
 use crate::error::AppError;
 use crate::lsp::backends::{
-    DEFAULT_IDLE_TTL_SECS, DEFAULT_MAX_WORKERS, LensConfig, load_config, resolve_backend,
+    DEFAULT_IDLE_TTL_SECS, DEFAULT_MAX_WORKERS, LensConfig, load_config, resolve_backend_with_opts,
+    workspace_bins_allowed,
 };
 use crate::lsp::client::LspClient;
 use crate::protocol::{Language, WorkerSummary};
@@ -22,6 +23,7 @@ pub struct WorkerKey {
 pub struct ManagedWorker {
     pub key: WorkerKey,
     pub backend_name: String,
+    pub from_workspace_bin: bool,
     pub client: Arc<LspClient>,
     pub sync: DiskSyncState,
     pub last_used: Instant,
@@ -59,47 +61,65 @@ impl WorkerPool {
             .max(1)
     }
 
-    async fn lookup_live(&self, key: &WorkerKey) -> Option<Arc<Mutex<ManagedWorker>>> {
+    async fn lookup_live(
+        &self,
+        key: &WorkerKey,
+        allow_workspace_bins: bool,
+    ) -> Option<Arc<Mutex<ManagedWorker>>> {
         // Clone Arc and immediately drop global map lock before awaiting worker mutex.
         let existing = { self.workers.lock().await.get(key).cloned() }?;
-        let alive = {
+        let ws_allowed = allow_workspace_bins || workspace_bins_allowed(&self.config());
+        let (alive, trust_revoked) = {
             let mut guard = existing.lock().await;
-            if guard.client.is_alive() {
-                guard.last_used = Instant::now();
-                true
+            if !guard.client.is_alive() {
+                (false, false)
+            } else if guard.from_workspace_bin && !ws_allowed {
+                // Trust was revoked (or an untrusted caller queried a workspace whose worker came
+                // from node_modules/.bin): refuse reuse and shut down the workspace-bin worker.
+                (false, true)
             } else {
-                false
+                guard.last_used = Instant::now();
+                (true, false)
             }
         };
         if alive {
             return Some(existing);
         }
-        // Remove dead entry only if it is still the same worker instance.
-        let mut map = self.workers.lock().await;
-        if map.get(key).is_some_and(|w| Arc::ptr_eq(w, &existing)) {
-            map.remove(key);
+        // Remove dead or trust-revoked entry only if it is still the same worker instance.
+        let removed = {
+            let mut map = self.workers.lock().await;
+            if map.get(key).is_some_and(|w| Arc::ptr_eq(w, &existing)) {
+                map.remove(key)
+            } else {
+                None
+            }
+        };
+        if trust_revoked && let Some(w) = removed {
+            w.lock().await.client.shutdown_graceful().await;
         }
         None
     }
 
-    /// Return an existing live worker or lazily spawn one for `(root, language)`.
+    /// Return an existing live worker or lazily spawn one for `(lang_root, language)`.
     /// Returns `Ok(None)` when no L3 backend binary is installed (allowing clean L1/textual fallback).
     pub async fn get_or_start(
         &self,
-        root: &Path,
+        workspace_root: &Path,
+        lang_root: &Path,
         language: Language,
+        allow_workspace_bins: bool,
     ) -> Result<Option<Arc<Mutex<ManagedWorker>>>, AppError> {
         let group = language.worker_group();
         let key = WorkerKey {
-            root: root.to_path_buf(),
+            root: lang_root.to_path_buf(),
             language: group,
         };
 
-        if let Some(live) = self.lookup_live(&key).await {
+        if let Some(live) = self.lookup_live(&key, allow_workspace_bins).await {
             return Ok(Some(live));
         }
 
-        // Single-flight startup lock for this specific `(root, language)`.
+        // Single-flight startup lock for this specific `(lang_root, language)`.
         let key_lock = {
             let mut locks = self.start_locks.lock().await;
             Arc::clone(
@@ -111,25 +131,28 @@ impl WorkerPool {
         let _start_guard = key_lock.lock().await;
 
         // Re-check after acquiring per-key startup lock in case a sibling caller just started it.
-        if let Some(live) = self.lookup_live(&key).await {
+        if let Some(live) = self.lookup_live(&key, allow_workspace_bins).await {
             return Ok(Some(live));
         }
 
         let cfg = self.config();
-        let Some(backend) = resolve_backend(root, group, &cfg) else {
+        let Some(backend) =
+            resolve_backend_with_opts(workspace_root, lang_root, group, &cfg, allow_workspace_bins)
+        else {
             return Ok(None);
         };
 
         self.evict_if_full().await;
 
         let client =
-            LspClient::spawn_and_initialize(&backend, root, Duration::from_secs(20)).await?;
+            LspClient::spawn_and_initialize(&backend, lang_root, Duration::from_secs(20)).await?;
         let mut sync = DiskSyncState::default();
-        sync.snapshot_manifests(root);
+        sync.snapshot_manifests(lang_root);
 
         let worker = Arc::new(Mutex::new(ManagedWorker {
             key: key.clone(),
             backend_name: backend.name,
+            from_workspace_bin: backend.from_workspace_bin,
             client,
             sync,
             last_used: Instant::now(),
@@ -144,11 +167,16 @@ impl WorkerPool {
     /// Returns `(worker, changed_paths)`.
     pub async fn sync_worker(
         &self,
-        root: &Path,
+        workspace_root: &Path,
+        lang_root: &Path,
         language: Language,
         files: &[PathBuf],
+        allow_workspace_bins: bool,
     ) -> Result<Option<(Arc<Mutex<ManagedWorker>>, HashSet<PathBuf>)>, AppError> {
-        let Some(worker) = self.get_or_start(root, language).await? else {
+        let Some(worker) = self
+            .get_or_start(workspace_root, lang_root, language, allow_workspace_bins)
+            .await?
+        else {
             return Ok(None);
         };
 
@@ -158,15 +186,18 @@ impl WorkerPool {
             let client = Arc::clone(&guard.client);
             guard
                 .sync
-                .sync_files(&client, root, language, files)
+                .sync_files(&client, lang_root, language, files)
                 .await?
         };
 
         match outcome {
             SyncOutcome::Synced { changed_paths } => Ok(Some((worker, changed_paths))),
             SyncOutcome::ReloadRequired { .. } => {
-                self.reload(Some(root), Some(language)).await?;
-                let Some(fresh) = self.get_or_start(root, language).await? else {
+                self.reload(Some(lang_root), Some(language)).await?;
+                let Some(fresh) = self
+                    .get_or_start(workspace_root, lang_root, language, allow_workspace_bins)
+                    .await?
+                else {
                     return Ok(None);
                 };
                 let changed = {
@@ -175,7 +206,7 @@ impl WorkerPool {
                     let client = Arc::clone(&guard.client);
                     match guard
                         .sync
-                        .sync_files(&client, root, language, files)
+                        .sync_files(&client, lang_root, language, files)
                         .await?
                     {
                         SyncOutcome::Synced { changed_paths } => changed_paths,

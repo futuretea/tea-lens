@@ -34,6 +34,8 @@ pub enum DaemonRequest {
     Warm {
         workspace: String,
         language: Option<Language>,
+        #[serde(default)]
+        allow_workspace_bins: bool,
     },
     Reload {
         workspace: Option<String>,
@@ -62,12 +64,16 @@ pub enum DaemonRequest {
         target: String,
         context_lines: usize,
         timeout_ms: u64,
+        #[serde(default)]
+        allow_workspace_bins: bool,
     },
     Impact {
         workspace: String,
         target: String,
         limit: usize,
         timeout_ms: u64,
+        #[serde(default)]
+        allow_workspace_bins: bool,
     },
     Check {
         workspace: String,
@@ -81,6 +87,8 @@ pub enum DaemonRequest {
         session_id: Option<String>,
         #[serde(default)]
         quiet_when_clean: bool,
+        #[serde(default)]
+        allow_workspace_bins: bool,
     },
     Rename {
         workspace: String,
@@ -93,6 +101,8 @@ pub enum DaemonRequest {
         forbid_globs: Vec<String>,
         #[serde(default)]
         expected_plan_hash: Option<String>,
+        #[serde(default)]
+        allow_workspace_bins: bool,
     },
 }
 
@@ -558,6 +568,7 @@ fn spawn_detached_daemon(state_dir: &Path) -> Result<Option<StartLockGuard>, App
     let mut cmd = Command::new(exe);
     cmd.args(["daemon", "__serve"])
         .env("TEA_LENS_HOME", state_dir)
+        .env_remove("TEA_LENS_ALLOW_WORKSPACE_BINS")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());

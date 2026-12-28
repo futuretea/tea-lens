@@ -137,7 +137,7 @@ pub fn resolve_in_workspace(
 }
 
 /// Strip Windows verbatim path prefixes (`\\?\` / `\\?\UNC\`) for lexical path comparison.
-fn strip_windows_verbatim(path: &Path) -> PathBuf {
+pub fn strip_windows_verbatim(path: &Path) -> PathBuf {
     let raw = path.to_string_lossy();
     if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
         PathBuf::from(format!(r"\\{unc}"))

@@ -30,7 +30,7 @@ use tea_lens::daemon::ipc::{
 use tea_lens::daemon::ledger::normalize_session_id;
 use tea_lens::daemon::server::run_daemon_server;
 use tea_lens::error::{AppError, ExitStatus, sanitize_inline, sanitize_line_preserve_indent};
-use tea_lens::lsp::backends::resolve_state_dir;
+use tea_lens::lsp::backends::{env_allows_workspace_bins, resolve_state_dir};
 use tea_lens::protocol::{
     CheckData, Confidence, ImpactData, InspectData, OutputFormat, RenameData, ResetBaselineData,
     ResponseEnvelope,
@@ -46,6 +46,13 @@ fn decode_envelope<T: DeserializeOwned>(val: Value) -> Result<ResponseEnvelope<T
             None,
         )
     })
+}
+
+struct CliCtx<'a> {
+    state_dir: &'a std::path::Path,
+    cwd: &'a std::path::Path,
+    fmt: OutputFormat,
+    allow_workspace_bins: bool,
 }
 
 async fn run(cli: Cli) -> Result<ExitStatus, AppError> {
@@ -64,44 +71,42 @@ async fn run(cli: Cli) -> Result<ExitStatus, AppError> {
         })?,
     };
     let state_dir = resolve_state_dir();
-    let fmt = cli.effective_format();
-    dispatch_command(cli.command, &state_dir, &cwd, fmt).await
+    let ctx = CliCtx {
+        state_dir: &state_dir,
+        cwd: &cwd,
+        fmt: cli.effective_format(),
+        allow_workspace_bins: cli.allow_workspace_bins || env_allows_workspace_bins(),
+    };
+    dispatch_command(cli.command, &ctx).await
 }
 
-async fn dispatch_command(
-    command: Command,
-    state_dir: &std::path::Path,
-    cwd: &std::path::Path,
-    fmt: OutputFormat,
-) -> Result<ExitStatus, AppError> {
+async fn dispatch_command(command: Command, ctx: &CliCtx<'_>) -> Result<ExitStatus, AppError> {
     match command {
         Command::Outline {
             path,
             exported,
             max_items,
             max_files,
-        } => run_outline_cli(cwd, fmt, path, exported, max_items, max_files),
-        Command::Doctor => run_doctor_cli(state_dir, cwd, fmt).await,
+        } => run_outline_cli(ctx, path, exported, max_items, max_files),
+        Command::Doctor => run_doctor_cli(ctx).await,
         Command::Inspect {
             target,
             context_lines,
             timeout_ms,
-        } => run_inspect_cli(state_dir, cwd, fmt, target, context_lines, timeout_ms).await,
+        } => run_inspect_cli(ctx, target, context_lines, timeout_ms).await,
         Command::Impact {
             target,
             limit,
             timeout_ms,
-        } => run_impact_cli(state_dir, cwd, fmt, target, limit, timeout_ms).await,
-        Command::Daemon { action } => run_daemon_cli(cwd, fmt, action).await,
-        other => dispatch_check_or_rename_cli(other, state_dir, cwd, fmt).await,
+        } => run_impact_cli(ctx, target, limit, timeout_ms).await,
+        Command::Daemon { action } => run_daemon_cli(ctx, action).await,
+        other => dispatch_check_or_rename_cli(other, ctx).await,
     }
 }
 
 async fn dispatch_check_or_rename_cli(
     command: Command,
-    state_dir: &std::path::Path,
-    cwd: &std::path::Path,
-    fmt: OutputFormat,
+    ctx: &CliCtx<'_>,
 ) -> Result<ExitStatus, AppError> {
     match command {
         Command::Check {
@@ -109,7 +114,7 @@ async fn dispatch_check_or_rename_cli(
             session,
             reset_baseline: true,
             ..
-        } => run_reset_baseline_cli(state_dir, cwd, fmt, session, files).await,
+        } => run_reset_baseline_cli(ctx, session, files).await,
         Command::Check {
             files,
             delta,
@@ -123,9 +128,7 @@ async fn dispatch_check_or_rename_cli(
             ..
         } => {
             run_check_cli(
-                state_dir,
-                cwd,
-                fmt,
+                ctx,
                 CheckCliArgs {
                     files,
                     delta,
@@ -150,9 +153,7 @@ async fn dispatch_check_or_rename_cli(
             timeout_ms,
         } => {
             run_rename_cli(
-                state_dir,
-                cwd,
-                fmt,
+                ctx,
                 RenameCliArgs {
                     target,
                     new_name,
@@ -192,15 +193,14 @@ struct RenameCliArgs {
 }
 
 fn run_outline_cli(
-    cwd: &std::path::Path,
-    fmt: OutputFormat,
+    ctx: &CliCtx<'_>,
     path: String,
     exported: bool,
     max_items: usize,
     max_files: usize,
 ) -> Result<ExitStatus, AppError> {
     let env = run_outline(
-        cwd,
+        ctx.cwd,
         OutlineOptions {
             path,
             exported_only: exported,
@@ -209,7 +209,7 @@ fn run_outline_cli(
         },
     )?;
     print_formatted(
-        fmt,
+        ctx.fmt,
         &env,
         || format_outline_human(&env),
         || format_outline_agent(&env),
@@ -217,15 +217,11 @@ fn run_outline_cli(
     Ok(ExitStatus::Success)
 }
 
-async fn run_doctor_cli(
-    state_dir: &std::path::Path,
-    cwd: &std::path::Path,
-    fmt: OutputFormat,
-) -> Result<ExitStatus, AppError> {
-    let running = is_daemon_running(state_dir).await;
-    let env = run_doctor(cwd, running)?;
+async fn run_doctor_cli(ctx: &CliCtx<'_>) -> Result<ExitStatus, AppError> {
+    let running = is_daemon_running(ctx.state_dir).await;
+    let env = run_doctor(ctx.cwd, running, ctx.allow_workspace_bins)?;
     print_formatted(
-        fmt,
+        ctx.fmt,
         &env,
         || format_doctor_human(&env),
         || format_doctor_agent(&env),
@@ -234,28 +230,27 @@ async fn run_doctor_cli(
 }
 
 async fn run_inspect_cli(
-    state_dir: &std::path::Path,
-    cwd: &std::path::Path,
-    fmt: OutputFormat,
+    ctx: &CliCtx<'_>,
     target: String,
     context_lines: usize,
     timeout_ms: u64,
 ) -> Result<ExitStatus, AppError> {
     let ipc_timeout = Duration::from_millis(timeout_ms.clamp(500, 60_000) + 10_000);
     let raw = request_with_autostart(
-        state_dir,
+        ctx.state_dir,
         &DaemonRequest::Inspect {
-            workspace: cwd.display().to_string(),
+            workspace: ctx.cwd.display().to_string(),
             target,
             context_lines,
             timeout_ms,
+            allow_workspace_bins: ctx.allow_workspace_bins,
         },
         ipc_timeout,
     )
     .await?;
     let env: ResponseEnvelope<InspectData> = decode_envelope(raw)?;
     print_formatted(
-        fmt,
+        ctx.fmt,
         &env,
         || format_inspect_human(&env),
         || format_inspect_agent(&env),
@@ -264,28 +259,27 @@ async fn run_inspect_cli(
 }
 
 async fn run_impact_cli(
-    state_dir: &std::path::Path,
-    cwd: &std::path::Path,
-    fmt: OutputFormat,
+    ctx: &CliCtx<'_>,
     target: String,
     limit: usize,
     timeout_ms: u64,
 ) -> Result<ExitStatus, AppError> {
     let ipc_timeout = Duration::from_millis(timeout_ms.clamp(500, 60_000) + 10_000);
     let raw = request_with_autostart(
-        state_dir,
+        ctx.state_dir,
         &DaemonRequest::Impact {
-            workspace: cwd.display().to_string(),
+            workspace: ctx.cwd.display().to_string(),
             target,
             limit,
             timeout_ms,
+            allow_workspace_bins: ctx.allow_workspace_bins,
         },
         ipc_timeout,
     )
     .await?;
     let env: ResponseEnvelope<ImpactData> = decode_envelope(raw)?;
     print_formatted(
-        fmt,
+        ctx.fmt,
         &env,
         || format_impact_human(&env),
         || format_impact_agent(&env),
@@ -294,18 +288,16 @@ async fn run_impact_cli(
 }
 
 async fn run_reset_baseline_cli(
-    state_dir: &std::path::Path,
-    cwd: &std::path::Path,
-    fmt: OutputFormat,
+    ctx: &CliCtx<'_>,
     session_id: Option<String>,
     files: Vec<String>,
 ) -> Result<ExitStatus, AppError> {
-    let endpoint = socket_endpoint(state_dir);
+    let endpoint = socket_endpoint(ctx.state_dir);
     let env: ResponseEnvelope<ResetBaselineData> = match send_ipc_request(
         &endpoint,
         &DaemonRequest::ResetBaseline {
             session_id: session_id.clone(),
-            workspace: Some(cwd.display().to_string()),
+            workspace: Some(ctx.cwd.display().to_string()),
             files,
         },
         Duration::from_secs(5),
@@ -316,7 +308,7 @@ async fn run_reset_baseline_cli(
         Err(err) if matches!(err.category.as_str(), "ipc_connect" | "ipc_connect_timeout") => {
             ResponseEnvelope::new(
                 "check.reset_baseline",
-                cwd.display().to_string(),
+                ctx.cwd.display().to_string(),
                 Confidence::Exact,
                 0,
                 ResetBaselineData {
@@ -332,27 +324,27 @@ async fn run_reset_baseline_cli(
         sanitize_inline(&env.data.session_id),
         env.data.cleared_entries
     );
-    print_formatted(fmt, &env, || human, || format_reset_baseline_agent(&env));
+    print_formatted(
+        ctx.fmt,
+        &env,
+        || human,
+        || format_reset_baseline_agent(&env),
+    );
     Ok(ExitStatus::Success)
 }
 
-async fn run_check_cli(
-    state_dir: &std::path::Path,
-    cwd: &std::path::Path,
-    fmt: OutputFormat,
-    args: CheckCliArgs,
-) -> Result<ExitStatus, AppError> {
+async fn run_check_cli(ctx: &CliCtx<'_>, args: CheckCliArgs) -> Result<ExitStatus, AppError> {
     let env: ResponseEnvelope<CheckData> = if args.workspace {
         let effective_wait = args.wait_ms.unwrap_or(60_000);
-        let ws_root = resolve_workspace_root(cwd)?;
-        execute_workspace_check(&ws_root, effective_wait).await?
+        let ws_root = resolve_workspace_root(ctx.cwd)?;
+        execute_workspace_check(&ws_root, effective_wait, ctx.allow_workspace_bins).await?
     } else {
         let effective_wait = args.wait_ms.unwrap_or(1200);
         let ipc_timeout = Duration::from_millis(effective_wait.clamp(100, 30_000) + 15_000);
         let raw = request_with_autostart(
-            state_dir,
+            ctx.state_dir,
             &DaemonRequest::Check {
-                workspace: cwd.display().to_string(),
+                workspace: ctx.cwd.display().to_string(),
                 files: args.files,
                 delta: args.delta,
                 workspace_mode: false,
@@ -361,6 +353,7 @@ async fn run_check_cli(
                 max_items: args.max_items,
                 session_id: args.session,
                 quiet_when_clean: args.quiet_when_clean,
+                allow_workspace_bins: ctx.allow_workspace_bins,
             },
             ipc_timeout,
         )
@@ -379,7 +372,7 @@ async fn run_check_cli(
         && !env.data.deferred
         && env.data.introduced.is_empty();
     print_formatted(
-        fmt,
+        ctx.fmt,
         &env,
         || {
             if quiet_suppress {
@@ -397,17 +390,12 @@ async fn run_check_cli(
     }
 }
 
-async fn run_rename_cli(
-    state_dir: &std::path::Path,
-    cwd: &std::path::Path,
-    fmt: OutputFormat,
-    args: RenameCliArgs,
-) -> Result<ExitStatus, AppError> {
+async fn run_rename_cli(ctx: &CliCtx<'_>, args: RenameCliArgs) -> Result<ExitStatus, AppError> {
     let ipc_timeout = Duration::from_millis(args.timeout_ms.clamp(500, 60_000) + 10_000);
     let raw = request_with_autostart(
-        state_dir,
+        ctx.state_dir,
         &DaemonRequest::Rename {
-            workspace: cwd.display().to_string(),
+            workspace: ctx.cwd.display().to_string(),
             target: args.target,
             new_name: args.new_name,
             apply: args.apply,
@@ -415,13 +403,14 @@ async fn run_rename_cli(
             timeout_ms: args.timeout_ms,
             forbid_globs: args.forbid_globs,
             expected_plan_hash: args.expected_plan_hash,
+            allow_workspace_bins: ctx.allow_workspace_bins,
         },
         ipc_timeout,
     )
     .await?;
     let env: ResponseEnvelope<RenameData> = decode_envelope(raw)?;
     print_formatted(
-        fmt,
+        ctx.fmt,
         &env,
         || format_rename_human(&env),
         || format_rename_agent(&env),
@@ -429,25 +418,21 @@ async fn run_rename_cli(
     Ok(ExitStatus::Success)
 }
 
-async fn run_daemon_cli(
-    cwd: &std::path::Path,
-    fmt: OutputFormat,
-    action: DaemonAction,
-) -> Result<ExitStatus, AppError> {
+async fn run_daemon_cli(ctx: &CliCtx<'_>, action: DaemonAction) -> Result<ExitStatus, AppError> {
     match action {
         DaemonAction::Status => {
-            let env = run_daemon_status(cwd).await?;
+            let env = run_daemon_status(ctx.cwd).await?;
             print_formatted(
-                fmt,
+                ctx.fmt,
                 &env,
                 || format_daemon_status_human(&env),
                 || format_daemon_status_agent(&env),
             );
         }
         DaemonAction::Endpoint => {
-            let env = run_daemon_endpoint(cwd);
+            let env = run_daemon_endpoint(ctx.cwd);
             print_formatted(
-                fmt,
+                ctx.fmt,
                 &env,
                 || format_daemon_endpoint_human(&env),
                 || format_daemon_endpoint_agent(&env),
@@ -455,25 +440,25 @@ async fn run_daemon_cli(
         }
         DaemonAction::Warm { language } => {
             let lang = language.as_deref().map(parse_language_arg).transpose()?;
-            let env = run_daemon_warm(cwd, lang).await?;
+            let env = run_daemon_warm(ctx.cwd, lang, ctx.allow_workspace_bins).await?;
             let text = format!(
                 "daemon warm ({}): {}\n",
                 env.workspace,
                 serde_json::to_string(&env.data).unwrap_or_default()
             );
-            print_formatted(fmt, &env, || text.clone(), || text.clone());
+            print_formatted(ctx.fmt, &env, || text.clone(), || text.clone());
         }
         DaemonAction::Reload { all, language } => {
             let lang = language.as_deref().map(parse_language_arg).transpose()?;
-            let env = run_daemon_reload(cwd, all, lang).await?;
+            let env = run_daemon_reload(ctx.cwd, all, lang).await?;
             let text = format!(
                 "daemon reload: {}\n",
                 serde_json::to_string(&env.data).unwrap_or_default()
             );
-            print_formatted(fmt, &env, || text.clone(), || text.clone());
+            print_formatted(ctx.fmt, &env, || text.clone(), || text.clone());
         }
         DaemonAction::Stop => {
-            let env = run_daemon_stop(cwd).await?;
+            let env = run_daemon_stop(ctx.cwd).await?;
             let stopped = env
                 .data
                 .get("stopped")
@@ -484,12 +469,12 @@ async fn run_daemon_cli(
             } else {
                 "tea-lens daemon was not running.\n".into()
             };
-            print_formatted(fmt, &env, || text.clone(), || text.clone());
+            print_formatted(ctx.fmt, &env, || text.clone(), || text.clone());
         }
         DaemonAction::Logs { lines } => {
-            let env = run_daemon_logs(cwd, lines)?;
+            let env = run_daemon_logs(ctx.cwd, lines)?;
             let text = format_daemon_logs_text(&env);
-            print_formatted(fmt, &env, || text.clone(), || text.clone());
+            print_formatted(ctx.fmt, &env, || text.clone(), || text.clone());
         }
         DaemonAction::Serve => unreachable!(),
     }

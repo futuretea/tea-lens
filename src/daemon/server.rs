@@ -182,7 +182,7 @@ fn spawn_background_supervisors(
 
     let sig_state = Arc::clone(state);
     tokio::spawn(async move {
-        wait_termination_signal().await;
+        crate::daemon::wait_termination_signal().await;
         sig_state.log("termination signal received");
         sig_state.request_shutdown();
     });
@@ -275,7 +275,8 @@ async fn dispatch_request(state: &Arc<DaemonState>, req: DaemonRequest) -> Resul
         DaemonRequest::Warm {
             workspace,
             language,
-        } => dispatch_warm(state, &workspace, language).await,
+            allow_workspace_bins,
+        } => dispatch_warm(state, &workspace, language, allow_workspace_bins).await,
         DaemonRequest::Reload {
             workspace,
             language,
@@ -324,6 +325,7 @@ async fn dispatch_semantic_request(
             target,
             context_lines,
             timeout_ms,
+            allow_workspace_bins,
         } => serialize_envelope(
             execute_inspect(
                 &state.pool,
@@ -331,6 +333,7 @@ async fn dispatch_semantic_request(
                 &target,
                 context_lines,
                 timeout_ms,
+                allow_workspace_bins,
             )
             .await?,
         ),
@@ -339,6 +342,7 @@ async fn dispatch_semantic_request(
             target,
             limit,
             timeout_ms,
+            allow_workspace_bins,
         } => serialize_envelope(
             execute_impact(
                 &state.pool,
@@ -346,6 +350,7 @@ async fn dispatch_semantic_request(
                 &target,
                 limit,
                 timeout_ms,
+                allow_workspace_bins,
             )
             .await?,
         ),
@@ -368,6 +373,7 @@ async fn dispatch_check_or_rename(
             max_items,
             session_id,
             quiet_when_clean,
+            allow_workspace_bins,
         } => serialize_envelope(
             execute_check(
                 &state.pool,
@@ -382,6 +388,7 @@ async fn dispatch_check_or_rename(
                     max_items,
                     session_id,
                     quiet_when_clean,
+                    allow_workspace_bins,
                 },
             )
             .await?,
@@ -395,6 +402,7 @@ async fn dispatch_check_or_rename(
             timeout_ms,
             forbid_globs,
             expected_plan_hash,
+            allow_workspace_bins,
         } => serialize_envelope(
             execute_rename(
                 &state.pool,
@@ -407,6 +415,7 @@ async fn dispatch_check_or_rename(
                     timeout_ms,
                     forbid_globs,
                     expected_plan_hash,
+                    allow_workspace_bins,
                 },
             )
             .await?,
@@ -495,6 +504,7 @@ async fn dispatch_warm(
     state: &DaemonState,
     workspace: &str,
     language: Option<crate::protocol::Language>,
+    allow_workspace_bins: bool,
 ) -> Result<Value, AppError> {
     let root = resolve_workspace_root(Path::new(workspace))?;
     let langs = match language {
@@ -504,7 +514,11 @@ async fn dispatch_warm(
     let mut started = Vec::new();
     let mut skipped = Vec::new();
     for lang in langs {
-        match state.pool.get_or_start(&root, lang).await? {
+        match state
+            .pool
+            .get_or_start(&root, &root, lang, allow_workspace_bins)
+            .await?
+        {
             Some(w) => {
                 let backend = w.lock().await.backend_name.clone();
                 started.push(json!({ "language": lang.as_str(), "backend": backend }));
@@ -569,26 +583,5 @@ fn acquire_daemon_lock(path: &Path) -> Result<Option<File>, AppError> {
             false,
             None,
         )),
-    }
-}
-
-async fn wait_termination_signal() {
-    #[cfg(unix)]
-    {
-        let ctrl_c = tokio::signal::ctrl_c();
-        if let Ok(mut sigterm) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            tokio::select! {
-                _ = ctrl_c => {}
-                _ = sigterm.recv() => {}
-            }
-        } else {
-            let _ = ctrl_c.await;
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
     }
 }

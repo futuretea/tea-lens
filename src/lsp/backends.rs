@@ -40,6 +40,7 @@ pub struct ResolvedBackend {
     pub args: Vec<String>,
     pub env: HashMap<String, String>,
     pub supports_tsserver_reload: bool,
+    pub from_workspace_bin: bool,
 }
 
 #[cfg(unix)]
@@ -165,13 +166,14 @@ pub fn load_config(state_dir: &Path) -> LensConfig {
         .unwrap_or_default()
 }
 
-pub fn workspace_bins_allowed(config: &LensConfig) -> bool {
-    if config.allow_workspace_bins {
-        return true;
-    }
+pub fn env_allows_workspace_bins() -> bool {
     env::var("TEA_LENS_ALLOW_WORKSPACE_BINS")
         .ok()
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+pub fn workspace_bins_allowed(config: &LensConfig) -> bool {
+    config.allow_workspace_bins || env_allows_workspace_bins()
 }
 
 /// Search `PATH` first, then trusted user-home toolchain directories (and optionally workspace bins
@@ -225,17 +227,39 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
+fn workspace_bin_dirs(workspace_root: &Path, lang_root: &Path, lang: Language) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if matches!(
+        lang.worker_group(),
+        Language::TypeScript | Language::JavaScript
+    ) {
+        let lang_bin = lang_root.join("node_modules").join(".bin");
+        dirs.push(lang_bin);
+        if workspace_root != lang_root {
+            let ws_bin = workspace_root.join("node_modules").join(".bin");
+            if !dirs.contains(&ws_bin) {
+                dirs.push(ws_bin);
+            }
+        }
+    }
+    dirs
+}
+
 fn fallback_toolchain_dirs(
     workspace_root: &Path,
+    lang_root: &Path,
     lang: Language,
     allow_ws_bins: bool,
-) -> Vec<PathBuf> {
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut dirs = Vec::new();
+    let ws_dirs = if allow_ws_bins {
+        workspace_bin_dirs(workspace_root, lang_root, lang)
+    } else {
+        Vec::new()
+    };
     match lang.worker_group() {
         Language::TypeScript | Language::JavaScript => {
-            if allow_ws_bins {
-                dirs.push(workspace_root.join("node_modules").join(".bin"));
-            }
+            dirs.extend(ws_dirs.iter().cloned());
         }
         Language::Go => {
             if let Some(home) = env::var_os("HOME") {
@@ -255,7 +279,7 @@ fn fallback_toolchain_dirs(
             }
         }
     }
-    dirs
+    (dirs, ws_dirs)
 }
 
 /// Resolve the L3 LSP backend binary for `(workspace_root, language)`.
@@ -266,17 +290,31 @@ pub fn resolve_backend(
     language: Language,
     config: &LensConfig,
 ) -> Option<ResolvedBackend> {
-    let group = language.worker_group();
-    let allow_ws = workspace_bins_allowed(config);
-    let extra = fallback_toolchain_dirs(workspace_root, group, allow_ws);
+    resolve_backend_with_opts(workspace_root, workspace_root, language, config, false)
+}
 
-    if let Some(env_res) = resolve_env_backend(group, &extra) {
-        return env_res;
-    }
-    if let Some(ovr) = config.servers.get(group.as_str()) {
-        return resolve_config_backend(group, ovr, &extra);
-    }
-    resolve_auto_backend(group, &extra)
+/// Same as `resolve_backend`, with explicit per-request `allow_workspace_bins` scoping
+/// (e.g. trusted repositories searching `<lang_root>/node_modules/.bin` and `<workspace_root>/node_modules/.bin`).
+pub fn resolve_backend_with_opts(
+    workspace_root: &Path,
+    lang_root: &Path,
+    language: Language,
+    config: &LensConfig,
+    allow_workspace_bins: bool,
+) -> Option<ResolvedBackend> {
+    let group = language.worker_group();
+    let allow_ws = allow_workspace_bins || workspace_bins_allowed(config);
+    let (extra, ws_dirs) = fallback_toolchain_dirs(workspace_root, lang_root, group, allow_ws);
+
+    let mut resolved = if let Some(env_res) = resolve_env_backend(group, &extra) {
+        env_res
+    } else if let Some(ovr) = config.servers.get(group.as_str()) {
+        resolve_config_backend(group, ovr, &extra)
+    } else {
+        resolve_auto_backend(group, &extra)
+    }?;
+    resolved.from_workspace_bin = ws_dirs.iter().any(|d| resolved.command.starts_with(d));
+    Some(resolved)
 }
 
 fn resolve_env_backend(group: Language, extra: &[PathBuf]) -> Option<Option<ResolvedBackend>> {
@@ -310,6 +348,7 @@ fn resolve_env_backend(group: Language, extra: &[PathBuf]) -> Option<Option<Reso
         args,
         env: HashMap::new(),
         supports_tsserver_reload: bin.contains("typescript-language-server"),
+        from_workspace_bin: false,
     }))
 }
 
@@ -330,6 +369,7 @@ fn resolve_config_backend(
         args: ovr.args.clone(),
         env: ovr.env.clone(),
         supports_tsserver_reload: ovr.command.contains("typescript-language-server"),
+        from_workspace_bin: false,
     })
 }
 
@@ -344,6 +384,7 @@ fn resolve_auto_backend(group: Language, extra: &[PathBuf]) -> Option<ResolvedBa
                 args: vec!["serve".into()],
                 env: HashMap::new(),
                 supports_tsserver_reload: false,
+                from_workspace_bin: false,
             }),
         Language::TypeScript | Language::JavaScript => {
             if let Some(tsgo) = find_executable_in_paths("tsgo", extra)
@@ -356,6 +397,7 @@ fn resolve_auto_backend(group: Language, extra: &[PathBuf]) -> Option<ResolvedBa
                     args: vec!["--lsp".into(), "--stdio".into()],
                     env: HashMap::new(),
                     supports_tsserver_reload: false,
+                    from_workspace_bin: false,
                 });
             }
             find_executable_in_paths("typescript-language-server", extra)
@@ -367,6 +409,7 @@ fn resolve_auto_backend(group: Language, extra: &[PathBuf]) -> Option<ResolvedBa
                     args: vec!["--stdio".into()],
                     env: HashMap::new(),
                     supports_tsserver_reload: true,
+                    from_workspace_bin: false,
                 })
         }
         Language::Rust => find_executable_in_paths("rust-analyzer", extra)
@@ -380,6 +423,7 @@ fn resolve_auto_backend(group: Language, extra: &[PathBuf]) -> Option<ResolvedBa
                 args: Vec::new(),
                 env: HashMap::new(),
                 supports_tsserver_reload: false,
+                from_workspace_bin: false,
             }),
     }
 }
@@ -414,7 +458,17 @@ pub fn detect_compiler_binary(
     language: Language,
     config: &LensConfig,
 ) -> Option<PathBuf> {
-    let extra = fallback_toolchain_dirs(workspace_root, language, workspace_bins_allowed(config));
+    detect_compiler_binary_with_opts(workspace_root, language, config, false)
+}
+
+pub fn detect_compiler_binary_with_opts(
+    workspace_root: &Path,
+    language: Language,
+    config: &LensConfig,
+    allow_workspace_bins: bool,
+) -> Option<PathBuf> {
+    let allow_ws = allow_workspace_bins || workspace_bins_allowed(config);
+    let (extra, _) = fallback_toolchain_dirs(workspace_root, workspace_root, language, allow_ws);
     match language.worker_group() {
         Language::Go => find_executable_in_paths("go", &extra),
         Language::TypeScript | Language::JavaScript => find_executable_in_paths("tsgo", &extra)
