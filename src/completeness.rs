@@ -15,6 +15,19 @@ use crate::workspace::{
 const MAX_TEXTUAL_MATCHES: usize = 2_000;
 const SCAN_TIMEOUT: Duration = Duration::from_secs(3);
 const SAMPLE_LIMIT: usize = 5;
+const SFC_TEMPLATE_EXTENSIONS: &[&str] = &["svelte", "vue", "astro"];
+
+fn completeness_extensions(
+    language: Language,
+) -> (&'static [&'static str], &'static [&'static str]) {
+    let group = language.worker_group();
+    match group {
+        Language::TypeScript | Language::JavaScript => {
+            (group.file_extensions(), SFC_TEMPLATE_EXTENSIONS)
+        }
+        _ => (group.file_extensions(), &[]),
+    }
+}
 
 /// Whole-word textual occurrence found by the `.gitignore`-aware scanner.
 #[derive(Debug, Clone)]
@@ -73,7 +86,7 @@ pub fn scan_textual_occurrences(
         return (Vec::new(), false);
     }
 
-    let exts = language.worker_group().file_extensions();
+    let (exts, extra_exts) = completeness_extensions(language);
     let deadline = Instant::now() + SCAN_TIMEOUT;
     let mut hits = Vec::new();
     let mut limit_reached = false;
@@ -101,7 +114,11 @@ pub fn scan_textual_occurrences(
         let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
             continue;
         };
-        if !exts.iter().any(|e| e.eq_ignore_ascii_case(ext)) {
+        if !exts
+            .iter()
+            .chain(extra_exts.iter())
+            .any(|e| e.eq_ignore_ascii_case(ext))
+        {
             continue;
         }
         let Ok(meta) = fs::metadata(path) else {
@@ -116,7 +133,7 @@ pub fn scan_textual_occurrences(
         if !content.contains(symbol) {
             continue;
         }
-        let file_lang = detect_file_language(path).unwrap_or(language);
+        let file_lang = detect_file_language(path);
         let rel = relative_display(workspace_root, path);
         if scan_file_occurrences(file_lang, path, &rel, &content, symbol, &mut hits) {
             limit_reached = true;
@@ -128,14 +145,16 @@ pub fn scan_textual_occurrences(
 }
 
 fn scan_file_occurrences(
-    file_lang: Language,
+    file_lang: Option<Language>,
     path: &Path,
     rel: &str,
     content: &str,
     symbol: &str,
     hits: &mut Vec<TextualHit>,
 ) -> bool {
-    let ignored = collect_non_code_ranges(file_lang, path, content);
+    let ignored = file_lang
+        .map(|lang| collect_non_code_ranges(lang, path, content))
+        .unwrap_or_default();
     let mut line_start_byte = 0usize;
     for (idx, raw_line) in content.split_inclusive('\n').enumerate() {
         let no_lf = raw_line.strip_suffix('\n').unwrap_or(raw_line);
@@ -240,6 +259,37 @@ pub fn format_completeness_warning(symbol: &str, report: &CompletenessReport) ->
         report.uncovered_files,
         report.samples.join(", ")
     )
+}
+
+/// Format a completeness warning that highlights sub-project boundaries when the LSP worker is
+/// rooted inside a nested manifest (e.g. a Go sub-module without `go.work`) and uncovered
+/// occurrences exist outside that sub-project.
+pub fn format_completeness_warning_with_scope(
+    workspace: &Path,
+    lang_root: &Path,
+    symbol: &str,
+    report: &CompletenessReport,
+) -> String {
+    if lang_root != workspace {
+        let sub_rel = relative_display(workspace, lang_root);
+        if !sub_rel.is_empty() && sub_rel != "." {
+            let sub_prefix = format!("{sub_rel}/");
+            let has_outside = report.samples.iter().any(|s| !s.starts_with(&sub_prefix));
+            if has_outside {
+                let safe_sub = sanitize_inline(&sub_rel);
+                return format!(
+                    "{} code occurrence(s) of `{}` across {} file(s) were not in LSP results (worker scoped to sub-project `{}`; cross-module callers outside `{}` or homonyms): {}",
+                    report.uncovered_count,
+                    symbol,
+                    report.uncovered_files,
+                    safe_sub,
+                    safe_sub,
+                    report.samples.join(", ")
+                );
+            }
+        }
+    }
+    format_completeness_warning(symbol, report)
 }
 
 #[cfg(test)]
@@ -371,5 +421,47 @@ mod tests {
         let cpp_rep = cpp_out.report.expect("C++ struct decl must be detected");
         assert_eq!(cpp_rep.uncovered_count, 1);
         assert_eq!(cpp_rep.samples, vec!["worker.cpp:4"]);
+    }
+
+    #[test]
+    fn catches_svelte_sfc_usages_and_formats_subproject_scope_warnings() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("actions.ts"),
+            "export function openDialog(el: HTMLElement) {}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("Modal.svelte"),
+            "<script>\nimport { openDialog } from './actions';\n</script>\n<button onclick={() => openDialog(el)}>Open</button>\n",
+        )
+        .unwrap();
+        let covered = vec![LocationHit {
+            file: "actions.ts".into(),
+            line: 1,
+            col: 17,
+            container: None,
+            preview: String::new(),
+        }];
+        let out = check_completeness(dir.path(), Language::TypeScript, "openDialog", &covered);
+        let rep = out
+            .report
+            .expect("Svelte SFC references must prevent false exact confidence");
+        assert_eq!(rep.uncovered_files, 1);
+        assert!(rep.samples.iter().any(|s| s == "Modal.svelte:4"));
+
+        let sub_report = CompletenessReport {
+            uncovered_count: 2,
+            uncovered_files: 2,
+            samples: vec!["pkg/cli/root.go:36".into(), "pkg/cli/mcp.go:449".into()],
+        };
+        let sub_msg = format_completeness_warning_with_scope(
+            dir.path(),
+            &dir.path().join("apiclient"),
+            "WithTokenFetcher",
+            &sub_report,
+        );
+        assert!(sub_msg.contains("worker scoped to sub-project `apiclient`"));
+        assert!(sub_msg.contains("cross-module callers outside `apiclient`"));
     }
 }

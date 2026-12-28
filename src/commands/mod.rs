@@ -6,6 +6,7 @@ pub mod dependents;
 pub mod doctor;
 pub mod impact;
 pub mod inspect;
+pub mod lsp_locations;
 pub mod outline;
 pub mod rename;
 pub mod rename_apply;

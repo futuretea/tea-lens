@@ -1,10 +1,11 @@
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::error::AppError;
 use crate::lsp::backends::{
-    detect_compiler_binary_with_opts, detect_workspace_languages, install_hint_for, load_config,
-    resolve_backend_with_opts, resolve_state_dir,
+    detect_compiler_binary_with_opts, detect_workspace_language_roots, install_hint_for,
+    load_config, resolve_backend_with_opts, resolve_state_dir,
 };
 use crate::protocol::{BackendHealth, Confidence, DoctorData, Language, ResponseEnvelope};
 use crate::workspace::{canonicalize_existing_path, resolve_workspace_root};
@@ -23,7 +24,9 @@ pub fn run_doctor(
         .unwrap_or(&workspace);
     let state_dir = resolve_state_dir();
     let config = load_config(&state_dir);
-    let detected = detect_workspace_languages(&workspace);
+    let detected_roots: HashMap<Language, PathBuf> = detect_workspace_language_roots(&workspace)
+        .into_iter()
+        .collect();
 
     let mut backends = Vec::new();
     for lang in [
@@ -34,9 +37,20 @@ pub fn run_doctor(
         Language::Java,
         Language::Cpp,
     ] {
-        let is_detected = detected.contains(&lang);
-        let resolved =
-            resolve_backend_with_opts(&workspace, lang_root, lang, &config, allow_workspace_bins);
+        let detected_root = detected_roots.get(&lang);
+        let is_detected = detected_root.is_some();
+        let effective_lang_root = if lang_root == workspace {
+            detected_root.map(PathBuf::as_path).unwrap_or(lang_root)
+        } else {
+            lang_root
+        };
+        let resolved = resolve_backend_with_opts(
+            &workspace,
+            effective_lang_root,
+            lang,
+            &config,
+            allow_workspace_bins,
+        );
         let compiler =
             detect_compiler_binary_with_opts(&workspace, lang, &config, allow_workspace_bins);
         let status = if resolved.is_some() {

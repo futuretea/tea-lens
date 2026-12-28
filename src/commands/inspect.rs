@@ -4,13 +4,16 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+use crate::commands::lsp_locations::{
+    count_filtered_references, extract_locations, filter_self_locations,
+    is_benign_implementation_error,
+};
 use crate::daemon::pool::WorkerPool;
 use crate::error::{AppError, sanitize_inline, sanitize_line_preserve_indent};
 use crate::protocol::{Confidence, InspectData, LocationHit, ResponseEnvelope};
-use crate::syntax::{analyze_file, enclosing_symbol_at_line, resolve_symbol_target};
+use crate::syntax::{analyze_file, resolve_symbol_target};
 use crate::workspace::{
-    line_text_1based, path_from_uri, read_source_bounded, relative_display, resolve_language_root,
-    resolve_workspace_root, uri_from_path,
+    read_source_bounded, resolve_language_root, resolve_workspace_root, uri_from_path,
 };
 
 const MAX_SNIPPET_LINES: usize = 30;
@@ -98,12 +101,20 @@ async fn run_lsp_inspect(
     let indexing = client.is_indexing().await;
 
     let bundle = query_lsp_inspect(&client, workspace, &resolved, &resolved_hit, timeout).await?;
+    let indexing = indexing || client.is_indexing().await;
     let (snip_path, snip_line) = resolve_snippet_target(workspace, &resolved, &bundle.definition);
     let snippet = extract_bounded_snippet(&snip_path, snip_line, context_lines);
 
-    let mut warnings = bundle.warnings;
+    let mut warnings: Vec<String> = bundle
+        .warnings
+        .into_iter()
+        .filter(|(_, is_timeout)| !(indexing && *is_timeout))
+        .map(|(msg, _)| msg)
+        .collect();
     let confidence = if indexing {
-        warnings.push("LSP server is still indexing workspace; results may be partial.".into());
+        warnings.push(format!(
+            "LSP server `{backend_name}` is still indexing workspace; results may be partial — retry shortly."
+        ));
         Confidence::Warming
     } else if bundle.any_failed || (bundle.definition.is_none() && bundle.signature.is_none()) {
         Confidence::Partial
@@ -159,39 +170,7 @@ struct LspInspectBundle {
     total_implementations: usize,
     reference_count: Option<usize>,
     any_failed: bool,
-    warnings: Vec<String>,
-}
-
-pub(crate) fn is_benign_implementation_error(err: &AppError) -> bool {
-    if err.category != "lsp_error" {
-        return false;
-    }
-    let lower = err.message.to_ascii_lowercase();
-    lower.contains("not a method")
-        || lower.contains("not an interface")
-        || lower.contains("not a type")
-        || lower.contains("does not implement")
-        || lower.contains("cannot implement")
-        || lower.contains("no implementations")
-        || lower.contains("method not found")
-        || lower.contains("(code -32601)")
-        || lower.contains("not supported")
-        || lower.contains("unsupported method")
-        || lower.contains("unsupported request")
-}
-
-pub(crate) fn filter_self_locations(
-    hits: Vec<LocationHit>,
-    self_a: &LocationHit,
-    self_b: Option<&LocationHit>,
-) -> Vec<LocationHit> {
-    hits.into_iter()
-        .filter(|h| {
-            let matches_a = h.file == self_a.file && h.line == self_a.line;
-            let matches_b = self_b.is_some_and(|b| h.file == b.file && h.line == b.line);
-            !matches_a && !matches_b
-        })
-        .collect()
+    warnings: Vec<(String, bool)>,
 }
 
 async fn query_lsp_inspect(
@@ -245,13 +224,16 @@ fn unpack_lsp_inspect(
     impl_res: Result<Value, AppError>,
     refs_res: Result<Value, AppError>,
 ) -> LspInspectBundle {
-    let mut warnings = Vec::new();
+    let mut warnings: Vec<(String, bool)> = Vec::new();
     let mut any_failed = false;
     let definition = match def_res {
         Ok(val) => extract_locations(workspace, &val).into_iter().next(),
         Err(e) => {
             any_failed = true;
-            warnings.push(format!("definition lookup failed: {e}"));
+            warnings.push((
+                format!("definition lookup failed: {e}"),
+                e.category == "lsp_timeout",
+            ));
             None
         }
     };
@@ -259,7 +241,10 @@ fn unpack_lsp_inspect(
         Ok(val) => parse_hover_value(&val),
         Err(e) => {
             any_failed = true;
-            warnings.push(format!("hover lookup failed: {e}"));
+            warnings.push((
+                format!("hover lookup failed: {e}"),
+                e.category == "lsp_timeout",
+            ));
             (None, None)
         }
     };
@@ -272,7 +257,10 @@ fn unpack_lsp_inspect(
         Err(e) if is_benign_implementation_error(&e) => Vec::new(),
         Err(e) => {
             any_failed = true;
-            warnings.push(format!("implementation lookup failed: {e}"));
+            warnings.push((
+                format!("implementation lookup failed: {e}"),
+                e.category == "lsp_timeout",
+            ));
             Vec::new()
         }
     };
@@ -288,7 +276,10 @@ fn unpack_lsp_inspect(
         }
         Err(e) => {
             any_failed = true;
-            warnings.push(format!("references lookup failed: {e}"));
+            warnings.push((
+                format!("references lookup failed: {e}"),
+                e.category == "lsp_timeout",
+            ));
             None
         }
     };
@@ -351,86 +342,6 @@ fn build_l1_fallback_inspect(
     env.backend = backend.or_else(|| Some("tree-sitter".into()));
     env.warnings = warnings;
     env
-}
-
-fn parse_raw_location(workspace: &Path, item: &Value) -> Option<(PathBuf, String, u32, u32)> {
-    let uri = item
-        .get("targetUri")
-        .or_else(|| item.get("uri"))
-        .and_then(Value::as_str)?;
-    let range = item
-        .get("targetSelectionRange")
-        .or_else(|| item.get("targetRange"))
-        .or_else(|| item.get("range"))?;
-    let abs_path = path_from_uri(uri)?;
-    let line1 = range.pointer("/start/line").and_then(Value::as_u64)? as u32 + 1;
-    let col1 = range.pointer("/start/character").and_then(Value::as_u64)? as u32 + 1;
-    let display_file = relative_display(workspace, &abs_path);
-    Some((abs_path, display_file, line1, col1))
-}
-
-fn count_filtered_references(workspace: &Path, value: &Value, decl: &LocationHit) -> usize {
-    let raw_list: Vec<&Value> = match value {
-        Value::Array(arr) => arr.iter().collect(),
-        Value::Object(_) => vec![value],
-        _ => return 0,
-    };
-    let mut seen = std::collections::HashSet::new();
-    let mut count = 0usize;
-    for item in raw_list {
-        let Some((_, file, line, col)) = parse_raw_location(workspace, item) else {
-            continue;
-        };
-        if !seen.insert((file.clone(), line, col)) {
-            continue;
-        }
-        if !(file == decl.file && line == decl.line) {
-            count += 1;
-        }
-    }
-    count
-}
-
-pub fn extract_locations(workspace: &Path, value: &Value) -> Vec<LocationHit> {
-    let raw_list: Vec<&Value> = match value {
-        Value::Array(arr) => arr.iter().collect(),
-        Value::Object(_) => vec![value],
-        _ => Vec::new(),
-    };
-
-    let mut file_cache: std::collections::HashMap<PathBuf, String> =
-        std::collections::HashMap::new();
-    let mut hits = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-
-    for item in raw_list {
-        let Some((abs_path, display_file, line1, col1)) = parse_raw_location(workspace, item)
-        else {
-            continue;
-        };
-        if !seen.insert((display_file.clone(), line1, col1)) {
-            continue;
-        }
-
-        let content = file_cache
-            .entry(abs_path.clone())
-            .or_insert_with(|| read_source_bounded(&abs_path).unwrap_or_default());
-        let preview = line_text_1based(content, line1)
-            .map(sanitize_inline)
-            .unwrap_or_default();
-        let container = crate::workspace::detect_file_language(&abs_path)
-            .and_then(|l| analyze_file(l, &abs_path, content).ok())
-            .and_then(|info| enclosing_symbol_at_line(&info, line1));
-
-        hits.push(LocationHit {
-            file: display_file,
-            line: line1,
-            col: col1,
-            container,
-            preview,
-        });
-    }
-    hits
 }
 
 fn parse_hover_value(value: &Value) -> (Option<String>, Option<String>) {
@@ -591,7 +502,7 @@ pub fn format_inspect_human(env: &ResponseEnvelope<InspectData>) -> String {
         }
     }
     for w in &env.warnings {
-        out.push_str(&format!("  warning: {w}\n"));
+        out.push_str(&format!("  warning: {}\n", sanitize_inline(w)));
     }
     out
 }

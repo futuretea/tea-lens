@@ -774,8 +774,16 @@ fn test_live_rust_analyzer_smoke() {
         "live rust-analyzer hover missing signature: {inspect}"
     );
 
-    let (cimp, impact) = env.run_json(fixture.path(), &["impact", "src/lib.rs::compute_score"]);
-    assert_eq!(cimp, 0);
+    let mut impact = Value::Null;
+    while Instant::now() < deadline {
+        let (cimp, val) = env.run_json(fixture.path(), &["impact", "src/lib.rs::compute_score"]);
+        assert_eq!(cimp, 0);
+        impact = val;
+        if impact["confidence"] != "warming" {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
     assert_eq!(impact["backend"], "rust-analyzer");
     assert!(
         impact["data"]["total_hits"].as_u64().unwrap() >= 2,

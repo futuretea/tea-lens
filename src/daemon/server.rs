@@ -23,7 +23,7 @@ use crate::daemon::ipc::{
 use crate::daemon::ledger::{DiagnosticsLedger, normalize_session_id};
 use crate::daemon::pool::WorkerPool;
 use crate::error::AppError;
-use crate::lsp::backends::{detect_workspace_languages, ensure_secure_state_dir};
+use crate::lsp::backends::{ensure_secure_state_dir, resolve_warm_targets};
 use crate::protocol::{Confidence, DaemonStatusData, ResetBaselineData, ResponseEnvelope};
 use crate::workspace::{lexical_in_workspace, resolve_in_workspace, resolve_workspace_root};
 
@@ -507,16 +507,17 @@ async fn dispatch_warm(
     allow_workspace_bins: bool,
 ) -> Result<Value, AppError> {
     let root = resolve_workspace_root(Path::new(workspace))?;
-    let langs = match language {
-        Some(l) => vec![l.worker_group()],
-        None => detect_workspace_languages(&root),
-    };
+    let root_for_scan = root.clone();
+    let targets =
+        tokio::task::spawn_blocking(move || resolve_warm_targets(&root_for_scan, language))
+            .await
+            .map_err(|e| AppError::backend(format!("Warm language probe failed: {e}"), None))?;
     let mut started = Vec::new();
     let mut skipped = Vec::new();
-    for lang in langs {
+    for (lang, lang_root) in targets {
         match state
             .pool
-            .warm_worker(&root, &root, lang, allow_workspace_bins)
+            .warm_worker(&root, &lang_root, lang, allow_workspace_bins)
             .await?
         {
             Some(backend) => {

@@ -13,7 +13,7 @@ use crate::commands::rename_apply::{
 use crate::commands::rename_policy::{
     compute_plan_hash, find_forbidden_paths, validate_new_identifier,
 };
-use crate::completeness::{check_completeness, format_completeness_warning};
+use crate::completeness::{check_completeness, format_completeness_warning_with_scope};
 use crate::daemon::pool::{ManagedWorker, WorkerPool};
 use crate::error::{AppError, sanitize_inline};
 use crate::lsp::backends::install_hint_for;
@@ -122,8 +122,13 @@ async fn finalize_rename(
         &plan.prepared_writes,
         &opts.forbid_globs,
     )?;
-    let (confidence, completeness, mut warnings) =
-        assess_rename_completeness(workspace, &resolved, indexing, &plan.covered_hits);
+    let (confidence, completeness, mut warnings) = assess_rename_completeness(
+        workspace,
+        lang_root,
+        &resolved,
+        indexing,
+        &plan.covered_hits,
+    );
     if !blocked_paths.is_empty() {
         warnings.push(format!(
             "Rename touches {} protected/forbidden path(s): {}",
@@ -390,6 +395,7 @@ fn build_rename_plan(
 
 fn assess_rename_completeness(
     workspace: &Path,
+    lang_root: &Path,
     resolved: &ResolvedSymbolTarget,
     indexing: bool,
     covered_hits: &[LocationHit],
@@ -408,7 +414,12 @@ fn assess_rename_completeness(
         );
     }
     if let Some(ref report) = comp_outcome.report {
-        warnings.push(format_completeness_warning(&resolved.symbol, report));
+        warnings.push(format_completeness_warning_with_scope(
+            workspace,
+            lang_root,
+            &resolved.symbol,
+            report,
+        ));
     }
     let confidence = if indexing {
         warnings.push(

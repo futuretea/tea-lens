@@ -5,14 +5,14 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::commands::inspect::{
+use crate::commands::lsp_locations::{
     extract_locations, filter_self_locations, is_benign_implementation_error,
 };
 use crate::completeness::{
-    check_completeness, format_completeness_warning, scan_textual_occurrences,
+    check_completeness, format_completeness_warning_with_scope, scan_textual_occurrences,
 };
 use crate::daemon::pool::WorkerPool;
-use crate::error::AppError;
+use crate::error::{AppError, sanitize_inline};
 use crate::protocol::{Confidence, ImpactData, ImpactGroup, LocationHit, ResponseEnvelope};
 use crate::syntax::resolve_symbol_target;
 use crate::workspace::{
@@ -69,6 +69,7 @@ pub async fn execute_impact(
 
     run_lsp_impact(
         &workspace,
+        &lang_root,
         worker,
         resolved,
         resolved_hit,
@@ -79,8 +80,10 @@ pub async fn execute_impact(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_lsp_impact(
     workspace: &Path,
+    lang_root: &Path,
     worker: Arc<tokio::sync::Mutex<crate::daemon::pool::ManagedWorker>>,
     resolved: crate::syntax::ResolvedSymbolTarget,
     resolved_hit: LocationHit,
@@ -98,6 +101,7 @@ async fn run_lsp_impact(
     let indexing = client.is_indexing().await;
 
     let (refs_res, impl_res) = query_lsp_impact(&client, &resolved, timeout).await?;
+    let indexing = indexing || client.is_indexing().await;
     let mut warnings = Vec::new();
     let ref_hits = match refs_res {
         Ok(val) => extract_locations(workspace, &val),
@@ -138,6 +142,7 @@ async fn run_lsp_impact(
 
     Ok(assemble_lsp_impact(
         workspace,
+        lang_root,
         resolved,
         resolved_hit,
         backend_name,
@@ -182,6 +187,7 @@ async fn query_lsp_impact(
 #[allow(clippy::too_many_arguments)]
 fn assemble_lsp_impact(
     workspace: &Path,
+    lang_root: &Path,
     resolved: crate::syntax::ResolvedSymbolTarget,
     resolved_hit: LocationHit,
     backend_name: String,
@@ -203,7 +209,12 @@ fn assemble_lsp_impact(
         );
     }
     if let Some(ref report) = comp_outcome.report {
-        warnings.push(format_completeness_warning(&resolved.symbol, report));
+        warnings.push(format_completeness_warning_with_scope(
+            workspace,
+            lang_root,
+            &resolved.symbol,
+            report,
+        ));
     }
 
     let (callers, tests) = partition_callers_and_tests(&resolved_hit, &impl_hits, ref_hits);
@@ -360,7 +371,7 @@ pub fn format_impact_human(env: &ResponseEnvelope<ImpactData>) -> String {
     append_group(&mut out, "callers", &d.callers);
     append_group(&mut out, "tests", &d.tests);
     for w in &env.warnings {
-        out.push_str(&format!("  warning: {w}\n"));
+        out.push_str(&format!("  warning: {}\n", sanitize_inline(w)));
     }
     out
 }

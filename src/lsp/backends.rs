@@ -1,8 +1,11 @@
+use std::collections::HashSet;
 use std::fs::{self, DirBuilder};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+use ignore::WalkBuilder;
 
 use crate::error::AppError;
-use crate::protocol::Language;
+use crate::protocol::{Language, is_ignored_crawl_dir};
 #[cfg(unix)]
 use crate::sys_unix::current_euid;
 
@@ -34,23 +37,29 @@ fn has_any_file(root: &Path, names: &[&str]) -> bool {
     names.iter().any(|name| root.join(name).is_file())
 }
 
-/// Detect which supported languages appear to be present in `workspace_root`.
-pub fn detect_workspace_languages(workspace_root: &Path) -> Vec<Language> {
+const MAX_SUBPROJECT_SCAN_DIRS: usize = 256;
+
+fn is_non_project_subdir(name: &str) -> bool {
+    is_ignored_crawl_dir(name)
+        || matches!(
+            name,
+            "third_party" | "testdata" | "fixtures" | "examples" | "docs"
+        )
+}
+
+fn detect_dir_languages(dir: &Path) -> Vec<Language> {
     let mut langs = Vec::new();
-    if has_any_file(workspace_root, &["go.work", "go.mod"]) {
+    if has_any_file(dir, &["go.work", "go.mod"]) {
         langs.push(Language::Go);
     }
-    if has_any_file(
-        workspace_root,
-        &["tsconfig.json", "jsconfig.json", "package.json"],
-    ) {
+    if has_any_file(dir, &["tsconfig.json", "jsconfig.json", "package.json"]) {
         langs.push(Language::TypeScript);
     }
-    if workspace_root.join("Cargo.toml").is_file() {
+    if dir.join("Cargo.toml").is_file() {
         langs.push(Language::Rust);
     }
     if has_any_file(
-        workspace_root,
+        dir,
         &[
             "pyproject.toml",
             "pyrightconfig.json",
@@ -63,7 +72,7 @@ pub fn detect_workspace_languages(workspace_root: &Path) -> Vec<Language> {
         langs.push(Language::Python);
     }
     if has_any_file(
-        workspace_root,
+        dir,
         &[
             "pom.xml",
             "build.gradle",
@@ -75,7 +84,7 @@ pub fn detect_workspace_languages(workspace_root: &Path) -> Vec<Language> {
         langs.push(Language::Java);
     }
     if has_any_file(
-        workspace_root,
+        dir,
         &[
             "compile_commands.json",
             "CMakeLists.txt",
@@ -83,14 +92,88 @@ pub fn detect_workspace_languages(workspace_root: &Path) -> Vec<Language> {
             ".clangd",
             "compile_flags.txt",
         ],
-    ) || workspace_root
-        .join("build")
-        .join("compile_commands.json")
-        .is_file()
+    ) || dir.join("build").join("compile_commands.json").is_file()
     {
         langs.push(Language::Cpp);
     }
     langs
+}
+
+/// Detect which supported languages appear at the root of `workspace_root`.
+pub fn detect_workspace_languages(workspace_root: &Path) -> Vec<Language> {
+    detect_dir_languages(workspace_root)
+}
+
+/// Detect supported languages and their shallowest project root within `workspace_root`,
+/// including nested sub-projects up to depth 2 (e.g. `ui/user/tsconfig.json`, `native/lib/CMakeLists.txt`).
+pub fn detect_workspace_language_roots(workspace_root: &Path) -> Vec<(Language, PathBuf)> {
+    let mut seen: HashSet<Language> = HashSet::new();
+    let mut out: Vec<(Language, PathBuf)> = Vec::new();
+    for lang in detect_dir_languages(workspace_root) {
+        if seen.insert(lang) {
+            out.push((lang, workspace_root.to_path_buf()));
+        }
+    }
+
+    let walker = WalkBuilder::new(workspace_root)
+        .hidden(true)
+        .git_ignore(true)
+        .git_global(true)
+        .git_exclude(true)
+        .max_depth(Some(2))
+        .filter_entry(|entry| {
+            entry.depth() == 0
+                || (entry.file_type().is_some_and(|ft| ft.is_dir())
+                    && !is_non_project_subdir(&entry.file_name().to_string_lossy()))
+        })
+        .build();
+
+    let mut subdirs: Vec<(usize, PathBuf)> = Vec::new();
+    for entry in walker.flatten() {
+        if entry.depth() == 0 {
+            continue;
+        }
+        if entry.file_type().is_some_and(|ft| ft.is_dir()) {
+            subdirs.push((entry.depth(), entry.into_path()));
+            if subdirs.len() >= MAX_SUBPROJECT_SCAN_DIRS {
+                break;
+            }
+        }
+    }
+    subdirs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    for (_, dir) in subdirs {
+        for lang in detect_dir_languages(&dir) {
+            if seen.insert(lang) {
+                out.push((lang, dir.clone()));
+            }
+        }
+    }
+    out
+}
+
+/// Resolve `(language, lang_root)` targets for `daemon warm`.
+/// - When an explicit language is requested, locates its shallowest nested sub-project root if
+///   absent at `workspace_root` (e.g. `ui/web` for `--language typescript`).
+/// - When no language is specified, warms only root-level languages to avoid over-spawning workers.
+pub fn resolve_warm_targets(
+    workspace_root: &Path,
+    language: Option<Language>,
+) -> Vec<(Language, PathBuf)> {
+    match language {
+        Some(l) => {
+            let group = l.worker_group();
+            let sub = detect_workspace_language_roots(workspace_root)
+                .into_iter()
+                .find_map(|(dl, dr)| (dl == group).then_some(dr))
+                .unwrap_or_else(|| workspace_root.to_path_buf());
+            vec![(group, sub)]
+        }
+        None => detect_workspace_languages(workspace_root)
+            .into_iter()
+            .map(|l| (l, workspace_root.to_path_buf()))
+            .collect(),
+    }
 }
 
 /// Ensure state dir exists with owner-only `0700` permissions (refusing symlinks and foreign owners).
@@ -216,6 +299,41 @@ mod tests {
         assert_eq!(
             resolve_compile_commands_dir(ws, &cpp_sub).as_deref(),
             Some(cpp_sub_build.as_path())
+        );
+    }
+
+    #[test]
+    fn detects_nested_subproject_language_roots_and_skips_ignored_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        fs::write(ws.join("go.mod"), "module example.com/app\n").unwrap();
+
+        let ui_user = ws.join("ui/user");
+        let native_cpp = ws.join("native/privacy-filter");
+        let docs_site = ws.join("docs");
+        let third_party = ws.join("third_party/rustlib");
+        for d in [&ui_user, &native_cpp, &docs_site, &third_party] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::write(ui_user.join("tsconfig.json"), "{}").unwrap();
+        fs::write(native_cpp.join("CMakeLists.txt"), "project(pf)\n").unwrap();
+        fs::write(docs_site.join("package.json"), "{}").unwrap();
+        fs::write(third_party.join("Cargo.toml"), "[package]\nname=\"x\"\n").unwrap();
+
+        let roots: std::collections::HashMap<Language, PathBuf> =
+            detect_workspace_language_roots(ws).into_iter().collect();
+        assert_eq!(roots.get(&Language::Go).map(PathBuf::as_path), Some(ws));
+        assert_eq!(
+            roots.get(&Language::TypeScript).map(PathBuf::as_path),
+            Some(ui_user.as_path())
+        );
+        assert_eq!(
+            roots.get(&Language::Cpp).map(PathBuf::as_path),
+            Some(native_cpp.as_path())
+        );
+        assert!(
+            !roots.contains_key(&Language::Rust),
+            "third_party Cargo.toml must not mark workspace as Rust"
         );
     }
 }
