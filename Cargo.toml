@@ -1,6 +1,6 @@
 [package]
 name = "tea-lens"
-version = "0.2.2"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.89"
 description = "Agent-native code intelligence CLI and detached semantic daemon: symbol-first navigation, delta diagnostics, and explicit completeness."
