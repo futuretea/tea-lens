@@ -48,9 +48,37 @@ fn is_ident_char(ch: char) -> bool {
     ch.is_alphanumeric() || ch == '_' || ch == '$'
 }
 
+fn is_ident_char_for(ch: char, allow_dollar: bool) -> bool {
+    ch.is_alphanumeric() || ch == '_' || (allow_dollar && ch == '$')
+}
+
+fn is_scannable_symbol(language: Language, symbol: &str) -> bool {
+    if symbol.is_empty() {
+        return false;
+    }
+    let body = if language == Language::Ruby {
+        symbol
+            .strip_suffix('?')
+            .or_else(|| symbol.strip_suffix('!'))
+            .unwrap_or(symbol)
+    } else {
+        symbol
+    };
+    !body.is_empty() && body.chars().all(is_ident_char)
+}
+
 /// Find ALL non-overlapping whole-word byte offsets of `symbol` in `line` using Unicode-aware
 /// identifier boundaries (`is_ident_char`).
 pub fn find_whole_word_matches(line: &str, symbol: &str) -> Vec<usize> {
+    find_whole_word_matches_for(line, symbol, true, false)
+}
+
+fn find_whole_word_matches_for(
+    line: &str,
+    symbol: &str,
+    allow_dollar: bool,
+    ruby_suffix_boundary: bool,
+) -> Vec<usize> {
     if symbol.is_empty() {
         return Vec::new();
     }
@@ -62,8 +90,11 @@ pub fn find_whole_word_matches(line: &str, symbol: &str) -> Vec<usize> {
         let left_ok = line[..start]
             .chars()
             .next_back()
-            .is_none_or(|c| !is_ident_char(c));
-        let right_ok = line[end..].chars().next().is_none_or(|c| !is_ident_char(c));
+            .is_none_or(|c| !is_ident_char_for(c, allow_dollar));
+        let right_ok = line[end..].chars().next().is_none_or(|c| {
+            !(is_ident_char_for(c, allow_dollar)
+                || (ruby_suffix_boundary && matches!(c, '?' | '!')))
+        });
         if left_ok && right_ok {
             out.push(start);
             search_from = end;
@@ -82,8 +113,12 @@ pub fn scan_textual_occurrences(
     language: Language,
     symbol: &str,
 ) -> (Vec<TextualHit>, bool) {
-    if symbol.is_empty() || !symbol.chars().all(is_ident_char) {
+    if symbol.is_empty() {
         return (Vec::new(), false);
+    }
+    if !is_scannable_symbol(language, symbol) {
+        // Non-scannable symbol (e.g. operator name): flag scan_truncated so callers never claim exact.
+        return (Vec::new(), true);
     }
 
     let (exts, extra_exts) = completeness_extensions(language);
@@ -157,11 +192,16 @@ fn scan_file_occurrences(
     let ignored = file_lang
         .map(|lang| collect_non_code_ranges(lang, path, content))
         .unwrap_or_default();
+    let allow_dollar = matches!(
+        file_lang,
+        None | Some(Language::TypeScript | Language::JavaScript)
+    );
+    let ruby_suffix_boundary = file_lang == Some(Language::Ruby) && !symbol.ends_with(['?', '!']);
     let mut line_start_byte = 0usize;
     for (idx, raw_line) in content.split_inclusive('\n').enumerate() {
         let no_lf = raw_line.strip_suffix('\n').unwrap_or(raw_line);
         let line = no_lf.strip_suffix('\r').unwrap_or(no_lf);
-        let matches = find_whole_word_matches(line, symbol);
+        let matches = find_whole_word_matches_for(line, symbol, allow_dollar, ruby_suffix_boundary);
         if !matches.is_empty() {
             let preview = sanitize_inline(line);
             for start in matches {
@@ -466,5 +506,36 @@ mod tests {
         );
         assert!(sub_msg.contains("worker scoped to sub-project `apiclient`"));
         assert!(sub_msg.contains("cross-module callers outside `apiclient`"));
+    }
+
+    #[test]
+    fn scans_ruby_predicate_bang_methods_and_php_dollar_interpolations() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("pred.rb"),
+            "# valid?\ns = 'valid?'\ndef check(x); x.valid?; x.save!; end\n",
+        )
+        .unwrap();
+        let pred = check_completeness(dir.path(), Language::Ruby, "valid?", &[])
+            .report
+            .expect("Ruby valid? must be detected");
+        assert_eq!(pred.samples, vec!["pred.rb:3"]);
+        let bang = check_completeness(dir.path(), Language::Ruby, "save!", &[])
+            .report
+            .expect("Ruby save! must be detected");
+        assert_eq!(bang.samples, vec!["pred.rb:3"]);
+        // Non-scannable symbol must mark scan_truncated rather than claiming clean completeness.
+        let non_scannable = check_completeness(dir.path(), Language::Cpp, "operator+", &[]);
+        assert!(non_scannable.scan_truncated);
+        // PHP interpolation `$tokenVal` must match `tokenVal`.
+        fs::write(
+            dir.path().join("auth.php"),
+            "<?php\n$s = \"ok={$tokenVal}\";\n",
+        )
+        .unwrap();
+        let php = check_completeness(dir.path(), Language::Php, "tokenVal", &[])
+            .report
+            .expect("PHP interpolation must be detected");
+        assert_eq!(php.samples, vec!["auth.php:2"]);
     }
 }

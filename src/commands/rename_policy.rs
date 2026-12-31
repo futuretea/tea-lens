@@ -116,19 +116,38 @@ pub fn validate_new_identifier(lang: Language, name: &str) -> Result<(), AppErro
     if name.is_empty() {
         return Err(AppError::usage("New symbol name cannot be empty.", None));
     }
-    let mut chars = name.chars();
-    let first = chars.next().unwrap();
-    let allow_dollar = matches!(lang, Language::TypeScript | Language::JavaScript);
+    let body = if lang == Language::Ruby {
+        name.strip_suffix('?')
+            .or_else(|| name.strip_suffix('!'))
+            .unwrap_or(name)
+    } else {
+        name
+    };
+    let Some(first) = body.chars().next() else {
+        return Err(AppError::usage(
+            format!("Invalid {} identifier `{name}`.", lang.as_str()),
+            None,
+        ));
+    };
+    let allow_dollar = matches!(
+        lang,
+        Language::TypeScript | Language::JavaScript | Language::Php
+    );
     let valid_first = first.is_ascii_alphabetic() || first == '_' || (allow_dollar && first == '$');
-    let valid_rest =
-        chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || (allow_dollar && c == '$'));
+    let valid_rest = body
+        .chars()
+        .skip(1)
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || (allow_dollar && c == '$'));
     if !valid_first || !valid_rest {
         return Err(AppError::usage(
             format!("Invalid {} identifier `{name}`.", lang.as_str()),
             None,
         ));
     }
-    if reserved_keywords_for(lang).contains(&name) {
+    if reserved_keywords_for(lang)
+        .split_whitespace()
+        .any(|kw| kw == name)
+    {
         return Err(AppError::usage(
             format!("`{name}` is a reserved {} keyword.", lang.as_str()),
             None,
@@ -137,236 +156,58 @@ pub fn validate_new_identifier(lang: Language, name: &str) -> Result<(), AppErro
     Ok(())
 }
 
-fn reserved_keywords_for(lang: Language) -> &'static [&'static str] {
-    match lang {
-        Language::Rust => RUST_KEYWORDS,
-        Language::Go => GO_KEYWORDS,
-        Language::TypeScript | Language::JavaScript => TS_KEYWORDS,
-        Language::Python => PYTHON_KEYWORDS,
-        Language::Java => JAVA_KEYWORDS,
-        Language::C => C_KEYWORDS,
-        Language::Cpp => CPP_KEYWORDS,
-    }
+const KEYWORD_TABLES: &[(Language, &str)] = &[
+    (Language::Rust, RUST_KEYWORDS),
+    (Language::Go, GO_KEYWORDS),
+    (Language::TypeScript, TS_KEYWORDS),
+    (Language::JavaScript, TS_KEYWORDS),
+    (Language::Python, PYTHON_KEYWORDS),
+    (Language::Java, JAVA_KEYWORDS),
+    (Language::Kotlin, KOTLIN_KEYWORDS),
+    (Language::Scala, SCALA_KEYWORDS),
+    (Language::Swift, SWIFT_KEYWORDS),
+    (Language::Php, PHP_KEYWORDS),
+    (Language::Ruby, RUBY_KEYWORDS),
+    (Language::CSharp, CSHARP_KEYWORDS),
+    (Language::C, C_KEYWORDS),
+    (Language::Cpp, CPP_KEYWORDS),
+    (Language::Lua, LUA_KEYWORDS),
+];
+
+fn reserved_keywords_for(lang: Language) -> &'static str {
+    KEYWORD_TABLES
+        .iter()
+        .find_map(|&(l, kw)| (l == lang).then_some(kw))
+        .unwrap_or("")
 }
 
-const JAVA_KEYWORDS: &[&str] = &[
-    "abstract",
-    "assert",
-    "boolean",
-    "break",
-    "byte",
-    "case",
-    "catch",
-    "char",
-    "class",
-    "const",
-    "continue",
-    "default",
-    "do",
-    "double",
-    "else",
-    "enum",
-    "extends",
-    "final",
-    "finally",
-    "float",
-    "for",
-    "goto",
-    "if",
-    "implements",
-    "import",
-    "instanceof",
-    "int",
-    "interface",
-    "long",
-    "native",
-    "new",
-    "package",
-    "private",
-    "protected",
-    "public",
-    "return",
-    "short",
-    "static",
-    "strictfp",
-    "super",
-    "switch",
-    "synchronized",
-    "this",
-    "throw",
-    "throws",
-    "transient",
-    "try",
-    "void",
-    "volatile",
-    "while",
-    "true",
-    "false",
-    "null",
-];
+const KOTLIN_KEYWORDS: &str = "as break class continue do else false for fun if in interface is null object package return super this throw true try typealias typeof val var when while";
 
-const C_KEYWORDS: &[&str] = &[
-    "auto", "break", "case", "char", "const", "continue", "default", "do", "double", "else",
-    "enum", "extern", "float", "for", "goto", "if", "inline", "int", "long", "register",
-    "restrict", "return", "short", "signed", "sizeof", "static", "struct", "switch", "typedef",
-    "union", "unsigned", "void", "volatile", "while",
-];
+const SCALA_KEYWORDS: &str = "abstract case catch class def do else enum export extends false final finally for given if implicit import lazy match new null object override package private protected return sealed super then this throw trait true try type val var while with yield";
 
-const CPP_KEYWORDS: &[&str] = &[
-    "alignas",
-    "alignof",
-    "auto",
-    "bool",
-    "break",
-    "case",
-    "catch",
-    "char",
-    "class",
-    "concept",
-    "const",
-    "consteval",
-    "constexpr",
-    "constinit",
-    "continue",
-    "co_await",
-    "co_return",
-    "co_yield",
-    "decltype",
-    "default",
-    "delete",
-    "do",
-    "double",
-    "else",
-    "enum",
-    "explicit",
-    "export",
-    "extern",
-    "false",
-    "float",
-    "for",
-    "friend",
-    "goto",
-    "if",
-    "inline",
-    "int",
-    "long",
-    "mutable",
-    "namespace",
-    "new",
-    "noexcept",
-    "nullptr",
-    "operator",
-    "private",
-    "protected",
-    "public",
-    "register",
-    "requires",
-    "return",
-    "short",
-    "signed",
-    "sizeof",
-    "static",
-    "struct",
-    "switch",
-    "template",
-    "this",
-    "throw",
-    "true",
-    "try",
-    "typedef",
-    "typeid",
-    "typename",
-    "union",
-    "unsigned",
-    "using",
-    "virtual",
-    "void",
-    "volatile",
-    "while",
-];
+const SWIFT_KEYWORDS: &str = "associatedtype break case catch class continue default defer deinit do else enum extension fallthrough false fileprivate for func guard if import in init inout internal is let nil operator private protocol public repeat rethrows return self Self static struct subscript super switch throw throws true try typealias var where while";
 
-const PYTHON_KEYWORDS: &[&str] = &[
-    "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue",
-    "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import",
-    "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while",
-    "with", "yield",
-];
+const PHP_KEYWORDS: &str = "abstract and array as break callable case catch class clone const continue declare default do echo else elseif empty enum extends false final finally fn for foreach function global goto if implements include include_once instanceof interface isset list match namespace new null or print private protected public readonly require require_once return static switch throw trait true try unset use var while xor yield";
 
-const RUST_KEYWORDS: &[&str] = &[
-    "fn", "let", "mut", "pub", "struct", "enum", "trait", "impl", "match", "if", "else", "for",
-    "while", "loop", "return", "break", "continue", "self", "Self", "super", "crate", "type",
-    "const", "static", "mod", "use", "where", "async", "await", "move", "ref", "in", "as",
-    "unsafe", "extern", "dyn", "true", "false",
-];
+const RUBY_KEYWORDS: &str = "BEGIN END alias and begin break case class def defined? do else elsif end ensure false for if in module next nil not or redo rescue retry return self super then true undef unless until when while yield";
 
-const GO_KEYWORDS: &[&str] = &[
-    "func",
-    "type",
-    "struct",
-    "interface",
-    "map",
-    "chan",
-    "go",
-    "defer",
-    "return",
-    "package",
-    "import",
-    "var",
-    "const",
-    "if",
-    "else",
-    "for",
-    "range",
-    "switch",
-    "case",
-    "default",
-    "select",
-    "break",
-    "continue",
-    "fallthrough",
-    "goto",
-];
+const CSHARP_KEYWORDS: &str = "abstract as base bool break byte case catch char checked class const continue decimal default delegate do double else enum event explicit extern false finally fixed float for foreach goto if implicit in int interface internal is lock long namespace new null object operator out override params private protected public readonly ref return sbyte sealed short sizeof stackalloc static string struct switch this throw true try typeof uint ulong unchecked unsafe ushort using virtual void volatile while";
 
-const TS_KEYWORDS: &[&str] = &[
-    "function",
-    "class",
-    "interface",
-    "type",
-    "const",
-    "let",
-    "var",
-    "return",
-    "import",
-    "export",
-    "default",
-    "if",
-    "else",
-    "for",
-    "while",
-    "switch",
-    "case",
-    "break",
-    "continue",
-    "new",
-    "this",
-    "super",
-    "true",
-    "false",
-    "null",
-    "undefined",
-    "typeof",
-    "void",
-    "delete",
-    "in",
-    "instanceof",
-    "async",
-    "await",
-    "yield",
-    "try",
-    "catch",
-    "finally",
-    "throw",
-];
+const LUA_KEYWORDS: &str = "and break do else elseif end false for function goto if in local nil not or repeat return then true until while";
+
+const JAVA_KEYWORDS: &str = "abstract assert boolean break byte case catch char class const continue default do double else enum extends final finally float for goto if implements import instanceof int interface long native new package private protected public return short static strictfp super switch synchronized this throw throws transient try void volatile while true false null";
+
+const C_KEYWORDS: &str = "auto break case char const continue default do double else enum extern float for goto if inline int long register restrict return short signed sizeof static struct switch typedef union unsigned void volatile while";
+
+const CPP_KEYWORDS: &str = "alignas alignof auto bool break case catch char class concept const consteval constexpr constinit continue co_await co_return co_yield decltype default delete do double else enum explicit export extern false float for friend goto if inline int long mutable namespace new noexcept nullptr operator private protected public register requires return short signed sizeof static struct switch template this throw true try typedef typeid typename union unsigned using virtual void volatile while";
+
+const PYTHON_KEYWORDS: &str = "False None True and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield";
+
+const RUST_KEYWORDS: &str = "fn let mut pub struct enum trait impl match if else for while loop return break continue self Self super crate type const static mod use where async await move ref in as unsafe extern dyn true false";
+
+const GO_KEYWORDS: &str = "func type struct interface map chan go defer return package import var const if else for range switch case default select break continue fallthrough goto";
+
+const TS_KEYWORDS: &str = "function class interface type const let var return import export default if else for while switch case break continue new this super true false null undefined typeof void delete in instanceof async await yield try catch finally throw";
 
 #[cfg(test)]
 mod tests {
@@ -380,7 +221,21 @@ mod tests {
         assert!(validate_new_identifier(Language::Rust, "return").is_err());
         assert!(validate_new_identifier(Language::Go, "123bad").is_err());
         assert!(validate_new_identifier(Language::TypeScript, "$ok1").is_ok());
+        assert!(validate_new_identifier(Language::Php, "$ok_var").is_ok());
         assert!(validate_new_identifier(Language::Rust, "$nope").is_err());
+        assert!(validate_new_identifier(Language::Kotlin, "fun").is_err());
+        assert!(validate_new_identifier(Language::Scala, "given").is_err());
+        assert!(validate_new_identifier(Language::Swift, "guard").is_err());
+        assert!(validate_new_identifier(Language::Php, "foreach").is_err());
+        assert!(validate_new_identifier(Language::Ruby, "unless").is_err());
+        assert!(validate_new_identifier(Language::Ruby, "defined?").is_err());
+        assert!(validate_new_identifier(Language::Ruby, "valid?").is_ok());
+        assert!(validate_new_identifier(Language::Ruby, "save!").is_ok());
+        assert!(validate_new_identifier(Language::Ruby, "?").is_err());
+        assert!(validate_new_identifier(Language::CSharp, "namespace").is_err());
+        assert!(validate_new_identifier(Language::Lua, "elseif").is_err());
+        assert!(validate_new_identifier(Language::Kotlin, "verifyToken").is_ok());
+        assert!(validate_new_identifier(Language::Lua, "verify_token").is_ok());
     }
 
     #[test]

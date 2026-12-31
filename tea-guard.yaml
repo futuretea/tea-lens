@@ -40,6 +40,7 @@ graph:
       layers:
         - name: foundation
           paths:
+            - "src/language.rs"
             - "src/protocol.rs"
             - "src/error.rs"
             - "src/workspace.rs"

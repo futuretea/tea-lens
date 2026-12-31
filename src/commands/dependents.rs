@@ -65,7 +65,7 @@ fn collect_target_stems(targets: &[PathBuf]) -> HashSet<String> {
         .iter()
         .filter_map(|p| {
             let stem = p.file_stem()?.to_str()?;
-            if stem == "mod" || stem == "index" || stem == "__init__" {
+            if matches!(stem, "mod" | "index" | "__init__" | "init") {
                 p.parent()?.file_name()?.to_str().map(str::to_string)
             } else {
                 Some(stem.to_string())
@@ -94,6 +94,17 @@ fn file_imports_any_stem(lang: Language, path: &Path, target_stems: &HashSet<Str
             .trim_end_matches(".pyi")
             .trim_end_matches(".py")
             .trim_end_matches(".java")
+            .trim_end_matches(".kts")
+            .trim_end_matches(".kt")
+            .trim_end_matches(".scala")
+            .trim_end_matches(".sc")
+            .trim_end_matches(".swift")
+            .trim_end_matches(".phtml")
+            .trim_end_matches(".php")
+            .trim_end_matches(".rake")
+            .trim_end_matches(".rb")
+            .trim_end_matches(".cs")
+            .trim_end_matches(".lua")
             .trim_end_matches(".hpp")
             .trim_end_matches(".hxx")
             .trim_end_matches(".hh")
@@ -113,6 +124,12 @@ fn file_imports_any_stem(lang: Language, path: &Path, target_stems: &HashSet<Str
                             | "as"
                             | "from"
                             | "import"
+                            | "using"
+                            | "require"
+                            | "require_relative"
+                            | "include"
+                            | "namespace"
+                            | "package"
                     )
             })
             .any(|seg| target_stems.contains(seg))

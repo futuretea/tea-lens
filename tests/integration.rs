@@ -1639,6 +1639,228 @@ pub fn list(a: &str, b: &str) {
     assert_eq!(l1_imp["data"]["total_hits"], 8);
 }
 
+fn test_extended_languages_l1_l3_and_doctor() {
+    struct Case {
+        lang: &'static str,
+        warm_arg: &'static str,
+        env_key: &'static str,
+        manifest: (&'static str, &'static str),
+        src_file: (&'static str, &'static str),
+        caller_file: (&'static str, &'static str),
+        test_file: (&'static str, &'static str),
+        target: &'static str,
+        expected_symbol: &'static str,
+    }
+
+    let cases = [
+        Case {
+            lang: "kotlin",
+            warm_arg: "kt",
+            env_key: "TEA_LENS_KOTLIN_LSP",
+            manifest: ("build.gradle.kts", "plugins {}\n"),
+            src_file: (
+                "src/main/kotlin/Auth.kt",
+                "class AuthService {\n    fun verifyToken(t: String): Boolean = t.isNotEmpty()\n}\n",
+            ),
+            caller_file: (
+                "src/main/kotlin/Caller.kt",
+                "fun run(s: AuthService): Boolean = s.verifyToken(\"ok\")\n",
+            ),
+            test_file: (
+                "src/test/kotlin/AuthTest.kt",
+                "fun testVerify(s: AuthService): Boolean = s.verifyToken(\"t\")\n",
+            ),
+            target: "src/main/kotlin/Auth.kt::AuthService.verifyToken",
+            expected_symbol: "verifyToken",
+        },
+        Case {
+            lang: "scala",
+            warm_arg: "scala",
+            env_key: "TEA_LENS_SCALA_LSP",
+            manifest: ("build.sbt", "name := \"demo\"\n"),
+            src_file: (
+                "src/main/scala/Auth.scala",
+                "class AuthService {\n  def verifyToken(t: String): Boolean = t.nonEmpty\n}\n",
+            ),
+            caller_file: (
+                "src/main/scala/Caller.scala",
+                "object Caller { def run(s: AuthService) = s.verifyToken(\"ok\") }\n",
+            ),
+            test_file: (
+                "src/test/scala/AuthSpec.scala",
+                "object AuthSpec { def check(s: AuthService) = s.verifyToken(\"t\") }\n",
+            ),
+            target: "src/main/scala/Auth.scala::AuthService.verifyToken",
+            expected_symbol: "verifyToken",
+        },
+        Case {
+            lang: "swift",
+            warm_arg: "swift",
+            env_key: "TEA_LENS_SWIFT_LSP",
+            manifest: ("Package.swift", "// swift-tools-version: 5.9\n"),
+            src_file: (
+                "Sources/Auth.swift",
+                "public struct AuthService {\n    public func verifyToken(_ t: String) -> Bool { !t.isEmpty }\n}\n",
+            ),
+            caller_file: (
+                "Sources/Caller.swift",
+                "func run(_ s: AuthService) -> Bool { s.verifyToken(\"ok\") }\n",
+            ),
+            test_file: (
+                "Tests/AuthTests.swift",
+                "func testVerify(_ s: AuthService) -> Bool { s.verifyToken(\"t\") }\n",
+            ),
+            target: "Sources/Auth.swift::AuthService.verifyToken",
+            expected_symbol: "verifyToken",
+        },
+        Case {
+            lang: "php",
+            warm_arg: "php",
+            env_key: "TEA_LENS_PHP_LSP",
+            manifest: ("composer.json", "{}\n"),
+            src_file: (
+                "src/Auth.php",
+                "<?php\nclass AuthService {\n    public function verifyToken(string $t): bool { return $t !== ''; }\n}\n",
+            ),
+            caller_file: (
+                "src/Caller.php",
+                "<?php\nfunction run(AuthService $s): bool { return $s->verifyToken('ok'); }\n",
+            ),
+            test_file: (
+                "tests/AuthTest.php",
+                "<?php\nfunction check(AuthService $s): bool { return $s->verifyToken('t'); }\n",
+            ),
+            target: "src/Auth.php::AuthService.verifyToken",
+            expected_symbol: "verifyToken",
+        },
+        Case {
+            lang: "ruby",
+            warm_arg: "rb",
+            env_key: "TEA_LENS_RUBY_LSP",
+            manifest: ("Gemfile", "source 'https://rubygems.org'\n"),
+            src_file: (
+                "lib/auth.rb",
+                "class AuthService\n  def verify_token(t)\n    !t.empty?\n  end\nend\n",
+            ),
+            caller_file: ("lib/caller.rb", "def run(s)\n  s.verify_token('ok')\nend\n"),
+            test_file: (
+                "spec/auth_spec.rb",
+                "def check(s)\n  s.verify_token('t')\nend\n",
+            ),
+            target: "lib/auth.rb::AuthService.verify_token",
+            expected_symbol: "verify_token",
+        },
+        Case {
+            lang: "csharp",
+            warm_arg: "cs",
+            env_key: "TEA_LENS_CSHARP_LSP",
+            manifest: ("Demo.csproj", "<Project />\n"),
+            src_file: (
+                "src/Auth.cs",
+                "public class AuthService {\n    public bool VerifyToken(string t) => t.Length > 0;\n}\n",
+            ),
+            caller_file: (
+                "src/Caller.cs",
+                "public class Caller { public bool Run(AuthService s) => s.VerifyToken(\"ok\"); }\n",
+            ),
+            test_file: (
+                "tests/AuthTests.cs",
+                "public class AuthTests { public bool Check(AuthService s) => s.VerifyToken(\"t\"); }\n",
+            ),
+            target: "src/Auth.cs::AuthService.VerifyToken",
+            expected_symbol: "VerifyToken",
+        },
+        Case {
+            lang: "lua",
+            warm_arg: "lua",
+            env_key: "TEA_LENS_LUA_LSP",
+            manifest: (".luarc.json", "{}\n"),
+            src_file: (
+                "lua/auth.lua",
+                "local M = {}\nfunction M.verify_token(t)\n  return #t > 0\nend\nreturn M\n",
+            ),
+            caller_file: (
+                "lua/caller.lua",
+                "local function run(m) return m.verify_token('ok') end\n",
+            ),
+            test_file: (
+                "spec/auth_spec.lua",
+                "local function check(m) return m.verify_token('t') end\n",
+            ),
+            target: "lua/auth.lua::M.verify_token",
+            expected_symbol: "verify_token",
+        },
+    ];
+
+    for c in &cases {
+        let ws = tempfile::tempdir().expect("create lang workspace");
+        for (rel, body) in [c.manifest, c.src_file, c.caller_file, c.test_file] {
+            let full = ws.path().join(rel);
+            if let Some(parent) = full.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(full, body).unwrap();
+        }
+        let env = TestEnv::new(Some((c.env_key, mock_lsp_cmd("--mode=pull"))));
+
+        // 1. Doctor detects the language and reports L3 backend ready via override.
+        let (dc, doc) = env.run_json(ws.path(), &["doctor"]);
+        assert_eq!(dc, 0, "{} doctor failed: {doc}", c.lang);
+        let backend = doc["data"]["backends"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["language"] == c.lang)
+            .unwrap_or_else(|| panic!("{} missing in doctor: {doc}", c.lang));
+        assert_eq!(
+            backend["detected_in_workspace"], true,
+            "{} should be detected: {doc}",
+            c.lang
+        );
+        assert_eq!(
+            backend["status"], "ready",
+            "{} doctor status: {doc}",
+            c.lang
+        );
+
+        // 2. L1 outline discovers exported symbols cleanly without daemon.
+        let (oc, out) = env.run_json(ws.path(), &["outline", c.src_file.0, "--exported"]);
+        assert_eq!(oc, 0, "{} outline failed: {out}", c.lang);
+        let items = out["data"]["files"][0]["items"].as_array().unwrap();
+        assert!(
+            items.iter().any(|i| i["name"] == c.expected_symbol),
+            "{} outline missing {}: {out}",
+            c.lang,
+            c.expected_symbol
+        );
+
+        // 3. L3 inspect + impact group callers and tests with exact confidence.
+        let (ic, insp) = env.run_json(ws.path(), &["inspect", c.target]);
+        assert_eq!(ic, 0, "{} inspect failed: {insp}", c.lang);
+        assert_eq!(insp["language"], c.lang);
+        assert_eq!(insp["confidence"], "exact");
+
+        let (mc, imp) = env.run_json(ws.path(), &["impact", c.target]);
+        assert_eq!(mc, 0, "{} impact failed: {imp}", c.lang);
+        assert_eq!(imp["language"], c.lang);
+        assert_eq!(imp["confidence"], "exact", "{} impact: {imp}", c.lang);
+        assert!(
+            imp["data"]["callers"]["total"].as_u64().unwrap_or(0) >= 1,
+            "{} callers missing: {imp}",
+            c.lang
+        );
+        assert!(
+            imp["data"]["tests"]["total"].as_u64().unwrap_or(0) >= 1,
+            "{} tests missing: {imp}",
+            c.lang
+        );
+
+        // 4. `daemon warm --language <alias>` accepts the language alias.
+        let (wc, warm) = env.run_json(ws.path(), &["daemon", "warm", "--language", c.warm_arg]);
+        assert_eq!(wc, 0, "{} warm failed: {warm}", c.lang);
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if let Some(stem) = Path::new(&args[0]).file_stem().and_then(|s| s.to_str()) {
@@ -1710,6 +1932,10 @@ fn main() {
         (
             "impact_reference_classification_and_inline_rust_tests",
             test_impact_reference_classification_and_inline_rust_tests,
+        ),
+        (
+            "extended_languages_l1_l3_and_doctor",
+            test_extended_languages_l1_l3_and_doctor,
         ),
         ("live_clangd_smoke", test_live_clangd_smoke),
         ("live_rust_analyzer_smoke", test_live_rust_analyzer_smoke),

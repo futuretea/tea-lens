@@ -8,30 +8,17 @@ use crate::error::AppError;
 use crate::protocol::{Language, is_ignored_crawl_dir};
 #[cfg(unix)]
 use crate::sys_unix::current_euid;
+use crate::workspace::dir_has_entry_with_ext;
 
 pub use crate::lsp::registry::{
     DEFAULT_IDLE_TTL_SECS, DEFAULT_MAX_WORKERS, LensConfig, ResolvedBackend, ServerOverride,
-    detect_compiler_binary, detect_compiler_binary_with_opts, env_allows_workspace_bins,
-    find_executable_in_paths, load_config, resolve_backend, resolve_backend_with_opts,
-    resolve_state_dir, workspace_bins_allowed,
+    env_allows_workspace_bins, find_executable_in_paths, load_config, resolve_state_dir,
+    workspace_bins_allowed,
 };
-
-pub fn install_hint_for(language: Language) -> &'static str {
-    match language.worker_group() {
-        Language::Go => "go install golang.org/x/tools/gopls@latest",
-        Language::TypeScript | Language::JavaScript => {
-            "npm i -g @typescript/native-preview (tsgo) or npm i -g typescript-language-server typescript"
-        }
-        Language::Rust => "rustup component add rust-analyzer",
-        Language::Python => {
-            "uv tool install basedpyright (or pipx install basedpyright / npm i -g pyright)"
-        }
-        Language::Java => "brew install jdtls (or install Eclipse jdtls on PATH)",
-        Language::C | Language::Cpp => {
-            "brew install llvm (macOS) or apt install clangd / winget install LLVM.LLVM"
-        }
-    }
-}
+pub use crate::lsp::toolchains::{
+    detect_compiler_binary, detect_compiler_binary_with_opts, install_hint_for, resolve_backend,
+    resolve_backend_with_opts,
+};
 
 fn has_any_file(root: &Path, names: &[&str]) -> bool {
     names.iter().any(|name| root.join(name).is_file())
@@ -47,31 +34,41 @@ fn is_non_project_subdir(name: &str) -> bool {
         )
 }
 
-fn detect_dir_languages(dir: &Path) -> Vec<Language> {
-    let mut langs = Vec::new();
-    if has_any_file(dir, &["go.work", "go.mod"]) {
-        langs.push(Language::Go);
+fn dir_has_shallow_source_ext(dir: &Path, ext: &str) -> bool {
+    let walker = WalkBuilder::new(dir)
+        .hidden(true)
+        .git_ignore(true)
+        .max_depth(Some(6))
+        .filter_entry(|entry| {
+            entry.depth() == 0
+                || !entry.file_type().is_some_and(|ft| ft.is_dir())
+                || !is_non_project_subdir(&entry.file_name().to_string_lossy())
+        })
+        .build();
+    for entry in walker.flatten().take(256) {
+        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+            continue;
+        }
+        let p = entry.path();
+        if p.extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case(ext))
+        {
+            return true;
+        }
     }
-    if has_any_file(dir, &["tsconfig.json", "jsconfig.json", "package.json"]) {
-        langs.push(Language::TypeScript);
+    false
+}
+
+fn has_jvm_sources(dir: &Path, standard_dirs: &[&str], ext: &str) -> bool {
+    standard_dirs.iter().any(|d| dir.join(d).is_dir()) || dir_has_shallow_source_ext(dir, ext)
+}
+
+fn detect_jvm_languages(dir: &Path, langs: &mut Vec<Language>) {
+    if has_any_file(dir, &["build.sbt", "build.sc"]) {
+        langs.push(Language::Scala);
     }
-    if dir.join("Cargo.toml").is_file() {
-        langs.push(Language::Rust);
-    }
-    if has_any_file(
-        dir,
-        &[
-            "pyproject.toml",
-            "pyrightconfig.json",
-            "setup.py",
-            "setup.cfg",
-            "requirements.txt",
-            "Pipfile",
-        ],
-    ) {
-        langs.push(Language::Python);
-    }
-    if has_any_file(
+    let has_gradle_or_maven = has_any_file(
         dir,
         &[
             "pom.xml",
@@ -80,22 +77,140 @@ fn detect_dir_languages(dir: &Path) -> Vec<Language> {
             "settings.gradle",
             "settings.gradle.kts",
         ],
-    ) {
-        langs.push(Language::Java);
+    );
+    if !has_gradle_or_maven {
+        return;
     }
-    if has_any_file(
+    let has_kotlin = has_jvm_sources(
         dir,
         &[
+            "src/main/kotlin",
+            "src/test/kotlin",
+            "src/commonMain/kotlin",
+        ],
+        "kt",
+    );
+    let has_scala = langs.contains(&Language::Scala)
+        || has_jvm_sources(dir, &["src/main/scala", "src/test/scala"], "scala");
+    let has_java = has_jvm_sources(dir, &["src/main/java", "src/test/java"], "java");
+    if has_java || (!has_kotlin && !has_scala) {
+        langs.push(Language::Java);
+    }
+    if has_kotlin {
+        langs.push(Language::Kotlin);
+    }
+    if has_scala && !langs.contains(&Language::Scala) {
+        langs.push(Language::Scala);
+    }
+}
+
+struct DirMarkerRule {
+    lang: Language,
+    files: &'static [&'static str],
+    exts: &'static [&'static str],
+    allow_dir_exts: bool,
+}
+
+const DIR_MARKER_RULES: &[DirMarkerRule] = &[
+    DirMarkerRule {
+        lang: Language::Go,
+        files: &["go.work", "go.mod"],
+        exts: &[],
+        allow_dir_exts: false,
+    },
+    DirMarkerRule {
+        lang: Language::TypeScript,
+        files: &["tsconfig.json", "jsconfig.json", "package.json"],
+        exts: &[],
+        allow_dir_exts: false,
+    },
+    DirMarkerRule {
+        lang: Language::Rust,
+        files: &["Cargo.toml"],
+        exts: &[],
+        allow_dir_exts: false,
+    },
+    DirMarkerRule {
+        lang: Language::Python,
+        files: &[
+            "pyproject.toml",
+            "pyrightconfig.json",
+            "setup.py",
+            "setup.cfg",
+            "requirements.txt",
+            "Pipfile",
+        ],
+        exts: &[],
+        allow_dir_exts: false,
+    },
+    DirMarkerRule {
+        lang: Language::Swift,
+        files: &["Package.swift"],
+        exts: &["xcodeproj", "xcworkspace"],
+        allow_dir_exts: true,
+    },
+    DirMarkerRule {
+        lang: Language::Php,
+        files: &[
+            "composer.json",
+            "phpstan.neon",
+            "phpstan.neon.dist",
+            "psalm.xml",
+        ],
+        exts: &[],
+        allow_dir_exts: false,
+    },
+    DirMarkerRule {
+        lang: Language::Ruby,
+        files: &["Gemfile", "Rakefile", ".ruby-version"],
+        exts: &["gemspec"],
+        allow_dir_exts: false,
+    },
+    DirMarkerRule {
+        lang: Language::CSharp,
+        files: &["Directory.Build.props", "global.json"],
+        exts: &["csproj", "sln", "slnx"],
+        allow_dir_exts: false,
+    },
+    DirMarkerRule {
+        lang: Language::Cpp,
+        files: &[
             "compile_commands.json",
             "CMakeLists.txt",
             "meson.build",
             ".clangd",
             "compile_flags.txt",
         ],
-    ) || dir.join("build").join("compile_commands.json").is_file()
-    {
-        langs.push(Language::Cpp);
+        exts: &[],
+        allow_dir_exts: false,
+    },
+    DirMarkerRule {
+        lang: Language::Lua,
+        files: &[
+            ".luarc.json",
+            ".luarc.jsonc",
+            ".luacheckrc",
+            "stylua.toml",
+            ".busted",
+        ],
+        exts: &["rockspec"],
+        allow_dir_exts: false,
+    },
+];
+
+fn detect_dir_languages(dir: &Path) -> Vec<Language> {
+    let mut langs = Vec::new();
+    for rule in DIR_MARKER_RULES {
+        let matched = has_any_file(dir, rule.files)
+            || (!rule.exts.is_empty()
+                && dir_has_entry_with_ext(dir, rule.exts, rule.allow_dir_exts))
+            || (rule.lang == Language::Cpp
+                && dir.join("build").join("compile_commands.json").is_file());
+        if matched {
+            langs.push(rule.lang);
+        }
     }
+    detect_jvm_languages(dir, &mut langs);
     langs
 }
 
@@ -334,6 +449,121 @@ mod tests {
         assert!(
             !roots.contains_key(&Language::Rust),
             "third_party Cargo.toml must not mark workspace as Rust"
+        );
+    }
+
+    #[test]
+    fn disambiguates_jvm_gradle_dsl_and_detects_extended_languages() {
+        // 1. Java-only project using Gradle Kotlin DSL (`build.gradle.kts`) must NOT detect Kotlin.
+        let java_only = tempfile::tempdir().unwrap();
+        fs::write(
+            java_only.path().join("build.gradle.kts"),
+            "plugins { java }\n",
+        )
+        .unwrap();
+        fs::create_dir_all(java_only.path().join("src/main/java")).unwrap();
+        fs::write(
+            java_only.path().join("src/main/java/App.java"),
+            "class App {}\n",
+        )
+        .unwrap();
+        let java_langs = detect_workspace_languages(java_only.path());
+        assert_eq!(java_langs, vec![Language::Java]);
+
+        // 2. Kotlin-only Gradle project must detect Kotlin without false-positive Java.
+        let kt_only = tempfile::tempdir().unwrap();
+        fs::write(kt_only.path().join("build.gradle.kts"), "").unwrap();
+        fs::create_dir_all(kt_only.path().join("src/main/kotlin")).unwrap();
+        fs::write(kt_only.path().join("src/main/kotlin/App.kt"), "class App\n").unwrap();
+        assert_eq!(
+            detect_workspace_languages(kt_only.path()),
+            vec![Language::Kotlin]
+        );
+
+        // 2b. Multi-module Kotlin Gradle repo (`app/src/main/kotlin/com/App.kt`, depth 5) detects Kotlin.
+        let kt_multi = tempfile::tempdir().unwrap();
+        fs::write(kt_multi.path().join("settings.gradle.kts"), "").unwrap();
+        fs::create_dir_all(kt_multi.path().join("app/src/main/kotlin/com")).unwrap();
+        fs::write(
+            kt_multi.path().join("app/src/main/kotlin/com/App.kt"),
+            "class App\n",
+        )
+        .unwrap();
+        assert_eq!(
+            detect_workspace_languages(kt_multi.path()),
+            vec![Language::Kotlin]
+        );
+
+        // 3. Multi-language repo detects Scala, Swift, PHP, Ruby, C#, and Lua.
+        let multi = tempfile::tempdir().unwrap();
+        let ws = multi.path();
+        fs::write(ws.join("build.sbt"), "").unwrap();
+        fs::write(ws.join("Package.swift"), "").unwrap();
+        fs::write(ws.join("composer.json"), "{}").unwrap();
+        fs::write(ws.join("Gemfile"), "").unwrap();
+        fs::write(ws.join("Demo.csproj"), "<Project />").unwrap();
+        fs::write(ws.join(".luarc.json"), "{}").unwrap();
+        let detected: HashSet<Language> = detect_workspace_languages(ws).into_iter().collect();
+        for expected in [
+            Language::Scala,
+            Language::Swift,
+            Language::Php,
+            Language::Ruby,
+            Language::CSharp,
+            Language::Lua,
+        ] {
+            assert!(
+                detected.contains(&expected),
+                "expected {:?} in {:?}",
+                expected,
+                detected
+            );
+        }
+    }
+
+    #[test]
+    fn resolves_extension_based_language_roots_for_csharp_swift_ruby_lua() {
+        use crate::workspace::resolve_language_root;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+
+        fs::write(ws.join("App.sln"), "").unwrap();
+        let cs_sub = ws.join("src/Core");
+        fs::create_dir_all(&cs_sub).unwrap();
+        fs::write(cs_sub.join("Core.csproj"), "<Project />").unwrap();
+        let cs_file = cs_sub.join("Auth.cs");
+        fs::write(&cs_file, "class Auth {}").unwrap();
+        assert_eq!(resolve_language_root(ws, &cs_file, Language::CSharp), ws);
+
+        let rb_sub = ws.join("gems/auth/lib");
+        fs::create_dir_all(&rb_sub).unwrap();
+        fs::write(ws.join("gems/auth/auth.gemspec"), "").unwrap();
+        let rb_file = rb_sub.join("auth.rb");
+        fs::write(&rb_file, "module Auth; end").unwrap();
+        assert_eq!(
+            resolve_language_root(ws, &rb_file, Language::Ruby),
+            ws.join("gems/auth")
+        );
+
+        let sw_sub = ws.join("ios/App/Sources");
+        fs::create_dir_all(&sw_sub).unwrap();
+        fs::create_dir_all(ws.join("ios/App/App.xcodeproj")).unwrap();
+        let sw_file = sw_sub.join("Auth.swift");
+        fs::write(&sw_file, "struct Auth {}").unwrap();
+        assert_eq!(
+            resolve_language_root(ws, &sw_file, Language::Swift),
+            ws.join("ios/App")
+        );
+
+        let lua_sub = ws.join("plugins/auth/lua");
+        fs::create_dir_all(&lua_sub).unwrap();
+        fs::write(ws.join("plugins/auth/auth-1.0.rockspec"), "").unwrap();
+        let lua_file = lua_sub.join("init.lua");
+        fs::write(&lua_file, "return {}").unwrap();
+        assert_eq!(
+            resolve_language_root(ws, &lua_file, Language::Lua),
+            ws.join("plugins/auth")
         );
     }
 }

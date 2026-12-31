@@ -10,6 +10,7 @@ use crate::error::{AppError, sanitize_inline};
 use crate::lsp::backends::{
     detect_compiler_binary_with_opts, detect_workspace_languages, load_config, resolve_state_dir,
 };
+use crate::lsp::toolchains::extra_compiler_args;
 use crate::protocol::{
     CheckData, CompilerCheckSection, Confidence, DiagnosticItem, Language, ResponseEnvelope,
 };
@@ -145,7 +146,7 @@ fn empty_workspace_check_response(
         },
     );
     env.warnings.push(
-        "No supported project markers found (Go, TypeScript, Rust, Python, Java, or C/C++) in workspace root."
+        "No supported project markers found (Go, TypeScript, Rust, Python, Java, Kotlin, Scala, Swift, PHP, Ruby, C#, C/C++, or Lua) in workspace root."
             .into(),
     );
     env
@@ -210,6 +211,7 @@ fn resolve_compiler_plan(
         Language::C | Language::Cpp => {
             cpp_compiler_args(workspace, &compiler, warnings, skipped_any)?
         }
+        other => extra_compiler_args(workspace, other, &compiler, warnings, skipped_any)?,
     };
     Some((compiler, args, display_cmd))
 }
@@ -353,22 +355,30 @@ fn build_compiler_section(
     )
 }
 
+const ERROR_SUBSTRINGS: &[&str] = &[
+    "error[",
+    ": error:",
+    ": error ",
+    " - error:",
+    "error ts",
+    "error cs",
+];
+const ERROR_PREFIXES: &[&str] = &["[error]", "e: "];
+const WARN_SUBSTRINGS: &[&str] = &[": warning:", " - warning:"];
+
 fn count_compiler_diagnostics(output: &str) -> (usize, usize) {
     let mut errors = 0usize;
     let mut warnings = 0usize;
     for line in output.lines() {
         let lower = line.to_ascii_lowercase();
-        if lower.contains("error[")
-            || lower.contains(": error:")
-            || lower.contains(" - error:")
-            || lower.contains("error ts")
-            || lower.starts_with("[error]")
-            || (lower.contains(".go:") && !lower.starts_with('#') && !lower.contains("warning"))
+        let is_go_err =
+            lower.contains(".go:") && !lower.starts_with('#') && !lower.contains("warning");
+        if is_go_err
+            || ERROR_SUBSTRINGS.iter().any(|s| lower.contains(s))
+            || ERROR_PREFIXES.iter().any(|p| lower.starts_with(p))
         {
             errors += 1;
-        } else if lower.contains(": warning:")
-            || lower.contains(" - warning:")
-            || lower.starts_with("warning:")
+        } else if lower.starts_with("warning:") || WARN_SUBSTRINGS.iter().any(|s| lower.contains(s))
         {
             warnings += 1;
         }

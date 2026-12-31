@@ -3,6 +3,7 @@ use std::path::Path;
 use tree_sitter::{Node, Tree};
 
 use crate::protocol::{Language, is_test_file};
+use crate::syntax::classify_extra::{is_extra_callee, is_extra_import_node};
 use crate::syntax::parser::parse_tree;
 use crate::syntax::test_context::is_inline_test_context;
 use crate::workspace::lsp_pos_to_byte_offset;
@@ -42,7 +43,7 @@ pub fn classify_reference_in_tree(
         return fallback_kind(rel_path);
     };
 
-    if is_import_context(lang, leaf) {
+    if is_import_context(lang, leaf, content) {
         return ReferenceKind::Import;
     }
     if is_test_file(rel_path) || is_inline_test_context(lang, leaf, content) {
@@ -74,7 +75,7 @@ fn node_at_offset(root: Node<'_>, offset: usize, content_len: usize) -> Option<N
         .or_else(|| root.descendant_for_byte_range(start, start))
 }
 
-fn is_import_context(lang: Language, leaf: Node<'_>) -> bool {
+fn is_import_context(lang: Language, leaf: Node<'_>, src: &str) -> bool {
     let mut cur = Some(leaf);
     let mut in_export_clause = false;
     while let Some(node) = cur {
@@ -101,6 +102,7 @@ fn is_import_context(lang: Language, leaf: Node<'_>) -> bool {
             Language::Java => kind == "import_declaration",
             Language::C => kind == "preproc_include",
             Language::Cpp => matches!(kind, "preproc_include" | "using_declaration"),
+            other => is_extra_import_node(other, node, src),
         };
         if matched {
             return true;
@@ -121,6 +123,7 @@ fn is_call_context(lang: Language, leaf: Node<'_>, src: &str) -> bool {
         Language::Python => is_python_callee(leaf),
         Language::Java => is_java_callee(leaf),
         Language::C | Language::Cpp => is_c_cpp_callee(leaf),
+        other => is_extra_callee(other, leaf, src),
     }
 }
 

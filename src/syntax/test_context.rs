@@ -1,10 +1,12 @@
 use tree_sitter::Node;
 
 use crate::protocol::Language;
+use crate::syntax::test_context_extra::is_extra_inline_test_context;
 
 /// Detect whether `leaf` lies inside an inline test scope within a non-test source file
 /// (e.g. Rust `#[cfg(test)] mod tests` / `#[test]` / `#![cfg(test)]`, Go `func Test*(t *testing.T)`,
-/// Python `def test_*` / `TestCase`, Java `@Test`, JS/TS `import.meta.vitest`, C++ `TEST*`).
+/// Python `def test_*` / `TestCase`, Java/Kotlin/Scala `@Test`, Swift `@Test` / `XCTestCase`,
+/// PHP `#[Test]` / `TestCase`, Ruby `TestCase`, C# `[Fact]`/`[Test]`, JS/TS `import.meta.vitest`, C++ `TEST*`).
 pub(crate) fn is_inline_test_context(lang: Language, leaf: Node<'_>, src: &str) -> bool {
     match lang {
         Language::Rust => is_rust_test_context(leaf, src),
@@ -13,6 +15,7 @@ pub(crate) fn is_inline_test_context(lang: Language, leaf: Node<'_>, src: &str) 
         Language::Java => is_java_test_context(leaf, src),
         Language::TypeScript | Language::JavaScript => is_js_ts_inline_test(leaf, src),
         Language::C | Language::Cpp => is_cpp_inline_test(leaf, src),
+        other => is_extra_inline_test_context(other, leaf, src),
     }
 }
 

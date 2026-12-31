@@ -13,21 +13,48 @@ use crate::protocol::{
     Confidence, DaemonEndpointData, DaemonStatusData, Language, ResponseEnvelope,
 };
 
+const LANG_ALIASES: &[(&str, Language)] = &[
+    ("go", Language::Go),
+    ("golang", Language::Go),
+    ("ts", Language::TypeScript),
+    ("typescript", Language::TypeScript),
+    ("js", Language::TypeScript),
+    ("javascript", Language::TypeScript),
+    ("rs", Language::Rust),
+    ("rust", Language::Rust),
+    ("py", Language::Python),
+    ("python", Language::Python),
+    ("java", Language::Java),
+    ("kt", Language::Kotlin),
+    ("kotlin", Language::Kotlin),
+    ("scala", Language::Scala),
+    ("swift", Language::Swift),
+    ("php", Language::Php),
+    ("rb", Language::Ruby),
+    ("ruby", Language::Ruby),
+    ("cs", Language::CSharp),
+    ("c#", Language::CSharp),
+    ("csharp", Language::CSharp),
+    ("c", Language::Cpp),
+    ("cpp", Language::Cpp),
+    ("c++", Language::Cpp),
+    ("cxx", Language::Cpp),
+    ("lua", Language::Lua),
+];
+
 pub fn parse_language_arg(raw: &str) -> Result<Language, AppError> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "go" | "golang" => Ok(Language::Go),
-        "ts" | "typescript" | "js" | "javascript" => Ok(Language::TypeScript),
-        "rs" | "rust" => Ok(Language::Rust),
-        "py" | "python" => Ok(Language::Python),
-        "java" => Ok(Language::Java),
-        "c" | "cpp" | "c++" | "cxx" => Ok(Language::Cpp),
-        other => Err(AppError::usage(
-            format!(
-                "Unsupported language `{other}`. Expected one of: go, ts, rust, python, java, c, cpp."
-            ),
-            None,
-        )),
-    }
+    let lower = raw.trim().to_ascii_lowercase();
+    LANG_ALIASES
+        .iter()
+        .find_map(|&(alias, lang)| (alias == lower).then_some(lang))
+        .ok_or_else(|| {
+            AppError::usage(
+                format!(
+                    "Unsupported language `{lower}`. Expected one of: go, ts, rust, python, java, kotlin, scala, swift, php, ruby, csharp, c, cpp, lua."
+                ),
+                None,
+            )
+        })
 }
 
 /// Resolve `state_dir` and IPC `endpoint` read-only without starting or contacting the daemon.

@@ -1,12 +1,15 @@
 pub mod c_cpp;
 pub mod classify;
+mod classify_extra;
 pub mod go;
 pub mod java;
+pub mod lang;
 pub mod parser;
 pub mod python;
 pub mod query;
 pub mod rust;
 pub mod test_context;
+mod test_context_extra;
 pub mod typescript;
 
 use std::path::Path;
@@ -40,6 +43,26 @@ pub struct ParsedFileInfo {
     pub local_imports: Vec<String>,
 }
 
+type ExtractorFn = fn(Node<'_>, &str) -> (Vec<ParsedSymbol>, Vec<String>);
+
+const EXTRACTORS: &[(Language, ExtractorFn)] = &[
+    (Language::Go, go::extract),
+    (Language::TypeScript, typescript::extract),
+    (Language::JavaScript, typescript::extract),
+    (Language::Rust, rust::extract),
+    (Language::Python, python::extract),
+    (Language::Java, java::extract),
+    (Language::Kotlin, lang::kotlin::extract),
+    (Language::Scala, lang::scala::extract),
+    (Language::Swift, lang::swift::extract),
+    (Language::Php, lang::php::extract),
+    (Language::Ruby, lang::ruby::extract),
+    (Language::CSharp, lang::csharp::extract),
+    (Language::C, c_cpp::extract),
+    (Language::Cpp, c_cpp::extract),
+    (Language::Lua, lang::lua::extract),
+];
+
 pub fn analyze_file(
     lang: Language,
     path: &Path,
@@ -48,14 +71,11 @@ pub fn analyze_file(
     let tree = parse_tree(lang, path, content)?;
     let root = tree.root_node();
     let total_lines = content.lines().count() as u32;
-    let (symbols, local_imports) = match lang {
-        Language::Go => go::extract(root, content),
-        Language::TypeScript | Language::JavaScript => typescript::extract(root, content),
-        Language::Rust => rust::extract(root, content),
-        Language::Python => python::extract(root, content),
-        Language::Java => java::extract(root, content),
-        Language::C | Language::Cpp => c_cpp::extract(root, content),
-    };
+    let extract_fn = EXTRACTORS
+        .iter()
+        .find_map(|&(l, f)| (l == lang).then_some(f))
+        .ok_or_else(|| AppError::usage(format!("Unsupported language: {}", lang.as_str()), None))?;
+    let (symbols, local_imports) = extract_fn(root, content);
     Ok(ParsedFileInfo {
         language: lang,
         total_lines,
@@ -126,6 +146,8 @@ pub(crate) fn leading_doc_line(node: Node<'_>, src: &str) -> Option<String> {
                 .trim_start_matches("///")
                 .trim_start_matches("//!")
                 .trim_start_matches("//")
+                .trim_start_matches("---")
+                .trim_start_matches("--")
                 .trim_start_matches("/**")
                 .trim_start_matches("/*")
                 .trim_end_matches("*/")

@@ -29,14 +29,7 @@ pub fn run_doctor(
         .collect();
 
     let mut backends = Vec::new();
-    for lang in [
-        Language::Go,
-        Language::TypeScript,
-        Language::Rust,
-        Language::Python,
-        Language::Java,
-        Language::Cpp,
-    ] {
+    for &lang in Language::ALL_WORKER_GROUPS {
         let detected_root = detected_roots.get(&lang);
         let is_detected = detected_root.is_some();
         let effective_lang_root = if lang_root == workspace {
@@ -80,7 +73,7 @@ pub fn run_doctor(
         Confidence::Exact,
         started.elapsed().as_millis() as u64,
         DoctorData {
-            l1_tree_sitter: "ready (go, typescript/js, rust, python, java, c/c++)".into(),
+            l1_tree_sitter: "ready (go, typescript/js, rust, python, java, kotlin, scala, swift, php, ruby, csharp, c/c++, lua)".into(),
             daemon_running,
             state_dir: state_dir.display().to_string(),
             backends,

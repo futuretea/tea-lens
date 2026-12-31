@@ -6,7 +6,9 @@ use sha2::{Digest, Sha256};
 use url::Url;
 
 use crate::error::AppError;
-use crate::protocol::Language;
+use crate::language::{
+    Language, WORKSPACE_MANIFEST_DIR_EXTS, WORKSPACE_MANIFEST_FILE_EXTS, WORKSPACE_MANIFEST_MARKERS,
+};
 
 /// Maximum source file size read into L1/L3 analysis (4 MiB).
 pub const MAX_SOURCE_FILE_BYTES: u64 = 4 * 1024 * 1024;
@@ -15,28 +17,31 @@ pub fn canonicalize_existing_path(path: &Path) -> Option<PathBuf> {
     fs::canonicalize(path).ok()
 }
 
-const WORKSPACE_MANIFEST_MARKERS: &[&str] = &[
-    "Cargo.toml",
-    "go.mod",
-    "tsconfig.json",
-    "package.json",
-    "pyproject.toml",
-    "pyrightconfig.json",
-    "setup.py",
-    "setup.cfg",
-    "requirements.txt",
-    "Pipfile",
-    "pom.xml",
-    "build.gradle",
-    "build.gradle.kts",
-    "settings.gradle",
-    "settings.gradle.kts",
-    "compile_commands.json",
-    "CMakeLists.txt",
-    "meson.build",
-    ".clangd",
-    "compile_flags.txt",
-];
+/// Return true if `dir` directly contains a regular file (or directory when `allow_dirs` is true)
+/// whose extension matches one of `exts` (case-insensitive). Bounded to direct entries only.
+pub fn dir_has_entry_with_ext(dir: &Path, exts: &[&str], allow_dirs: bool) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten().take(256) {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let type_ok = ft.is_file() || (allow_dirs && ft.is_dir());
+        if !type_ok {
+            continue;
+        }
+        let path = entry.path();
+        if path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| exts.iter().any(|want| e.eq_ignore_ascii_case(want)))
+        {
+            return true;
+        }
+    }
+    false
+}
 
 /// Resolve the canonical workspace/worktree root for a target path or cwd.
 pub fn resolve_workspace_root(start: &Path) -> Result<PathBuf, AppError> {
@@ -63,9 +68,11 @@ pub fn resolve_workspace_root(start: &Path) -> Result<PathBuf, AppError> {
             return Ok(ancestor.to_path_buf());
         }
         if best_manifest.is_none()
-            && WORKSPACE_MANIFEST_MARKERS
+            && (WORKSPACE_MANIFEST_MARKERS
                 .iter()
                 .any(|marker| ancestor.join(marker).is_file())
+                || dir_has_entry_with_ext(ancestor, WORKSPACE_MANIFEST_FILE_EXTS, false)
+                || dir_has_entry_with_ext(ancestor, WORKSPACE_MANIFEST_DIR_EXTS, true))
         {
             best_manifest = Some(ancestor.to_path_buf());
         }
@@ -73,60 +80,51 @@ pub fn resolve_workspace_root(start: &Path) -> Result<PathBuf, AppError> {
     Ok(best_manifest.unwrap_or(canonical))
 }
 
+fn lang_ext_marker_matches(ancestor: &Path, group: Language) -> bool {
+    match group {
+        Language::CSharp => dir_has_entry_with_ext(ancestor, &["sln", "slnx", "csproj"], false),
+        Language::Swift => dir_has_entry_with_ext(ancestor, &["xcworkspace", "xcodeproj"], true),
+        Language::Ruby => dir_has_entry_with_ext(ancestor, &["gemspec"], false),
+        Language::Lua => dir_has_entry_with_ext(ancestor, &["rockspec"], false),
+        _ => false,
+    }
+}
+
 /// Detect the nearest language-specific project root inside or at `workspace_root` for a file.
 pub fn resolve_language_root(workspace_root: &Path, file: &Path, lang: Language) -> PathBuf {
     let start = file.parent().unwrap_or(workspace_root);
-    let markers: &[&str] = match lang.worker_group() {
-        Language::Go => &["go.work", "go.mod"],
-        Language::Rust => &["Cargo.toml"],
-        Language::TypeScript | Language::JavaScript => {
-            &["tsconfig.json", "jsconfig.json", "package.json"]
-        }
-        Language::Python => &[
-            "pyproject.toml",
-            "pyrightconfig.json",
-            "setup.py",
-            "setup.cfg",
-            "requirements.txt",
-            "Pipfile",
-        ],
-        Language::Java => &[
-            "settings.gradle.kts",
-            "settings.gradle",
-            "pom.xml",
-            "build.gradle.kts",
-            "build.gradle",
-        ],
-        Language::C | Language::Cpp => &[
-            "compile_commands.json",
-            "CMakeLists.txt",
-            "meson.build",
-            ".clangd",
-            "compile_flags.txt",
-        ],
-    };
+    let group = lang.worker_group();
+    let markers = group.root_markers();
 
-    // For Go workspaces and Cargo workspaces, prefer the highest matching workspace root within `workspace_root`.
+    // Prefer highest matching workspace root for Go workspaces, Cargo workspaces, and C# solutions,
+    // and nearest project root otherwise.
+    let mut highest_ws: Option<PathBuf> = None;
     let mut found: Option<PathBuf> = None;
     for ancestor in start.ancestors() {
+        if group == Language::CSharp && dir_has_entry_with_ext(ancestor, &["sln", "slnx"], false) {
+            highest_ws = Some(ancestor.to_path_buf());
+        }
         for marker in markers {
             if ancestor.join(marker).is_file() {
-                if *marker == "go.work" {
-                    return ancestor.to_path_buf();
-                }
-                if *marker == "Cargo.toml" && cargo_toml_is_workspace(&ancestor.join(marker)) {
-                    return ancestor.to_path_buf();
-                }
-                if found.is_none() {
+                if *marker == "go.work"
+                    || (*marker == "Cargo.toml" && cargo_toml_is_workspace(&ancestor.join(marker)))
+                {
+                    highest_ws = Some(ancestor.to_path_buf());
+                } else if found.is_none() {
                     found = Some(ancestor.to_path_buf());
                 }
             }
+        }
+        if found.is_none() && lang_ext_marker_matches(ancestor, group) {
+            found = Some(ancestor.to_path_buf());
         }
         if ancestor == workspace_root {
             break;
         }
     }
-    found.unwrap_or_else(|| workspace_root.to_path_buf())
+    highest_ws
+        .or(found)
+        .unwrap_or_else(|| workspace_root.to_path_buf())
 }
 
 fn cargo_toml_is_workspace(path: &Path) -> bool {
@@ -552,26 +550,6 @@ mod tests {
         let doc = "first\na中🚀foo\nlast\n";
         let abs_off = lsp_pos_to_byte_offset(doc, 1, 4);
         assert_eq!(&doc[abs_off..abs_off + 3], "foo");
-    }
-
-    #[test]
-    fn classifies_test_files_across_languages() {
-        assert!(is_test_file("pkg/foo_test.go"));
-        assert!(is_test_file("src/app.spec.tsx"));
-        assert!(is_test_file("tests/integration.rs"));
-        assert!(is_test_file("pkg/test_auth.py"));
-        assert!(is_test_file("pkg/auth_test.py"));
-        assert!(is_test_file("src/test/java/com/acme/AuthTest.java"));
-        assert!(is_test_file("src/main/java/AuthServiceTest.java"));
-        assert!(is_test_file("src/main/java/AuthServiceIT.java"));
-        assert!(is_test_file("src/auth_test.cpp"));
-        assert!(is_test_file("src/test_auth.c"));
-        assert!(!is_test_file("src/provider.ts"));
-        assert!(!is_test_file("pkg/auth.py"));
-        assert!(!is_test_file("src/main/java/com/acme/AuthService.java"));
-        assert!(!is_test_file("src/main/java/com/acme/Audit.java"));
-        assert!(!is_test_file("src/main/java/com/acme/Commit.java"));
-        assert!(!is_test_file("src/auth.cpp"));
     }
 
     #[test]

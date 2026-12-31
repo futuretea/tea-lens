@@ -16,7 +16,7 @@ pub struct LensConfig {
     pub idle_ttl_secs: Option<u64>,
     #[serde(default)]
     pub max_workers: Option<usize>,
-    /// Explicitly opt in to executing workspace-local bins (`node_modules/.bin`, `.venv/bin`) after `PATH`.
+    /// Explicitly opt in to executing workspace-local bins (`node_modules/.bin`, `.venv/bin`, `vendor/bin`) after `PATH`.
     #[serde(default)]
     pub allow_workspace_bins: bool,
     #[serde(default)]
@@ -169,12 +169,20 @@ fn workspace_bin_dirs(workspace_root: &Path, lang_root: &Path, lang: Language) -
                 }
             }
         }
-        Language::Go | Language::Rust | Language::Java | Language::C | Language::Cpp => {}
+        Language::Php => {
+            for r in roots {
+                let p = r.join("vendor").join("bin");
+                if !dirs.contains(&p) {
+                    dirs.push(p);
+                }
+            }
+        }
+        _ => {}
     }
     dirs
 }
 
-fn fallback_toolchain_dirs(
+pub(crate) fn fallback_toolchain_dirs(
     workspace_root: &Path,
     lang_root: &Path,
     lang: Language,
@@ -186,90 +194,135 @@ fn fallback_toolchain_dirs(
     } else {
         Vec::new()
     };
-    match lang.worker_group() {
-        Language::TypeScript | Language::JavaScript => {
-            dirs.extend(ws_dirs.iter().cloned());
-        }
+    let group = lang.worker_group();
+    let home = env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    push_trusted_toolchain_dirs(group, home.as_deref(), &mut dirs);
+    dirs.extend(ws_dirs.iter().cloned());
+    (dirs, ws_dirs)
+}
+
+fn push_trusted_toolchain_dirs(group: Language, home: Option<&Path>, dirs: &mut Vec<PathBuf>) {
+    match group {
+        Language::Go => push_go_toolchain_dirs(home, dirs),
+        Language::Rust => push_rust_toolchain_dirs(home, dirs),
         Language::Python => {
-            if let Some(home) = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE")) {
-                dirs.push(PathBuf::from(home).join(".local").join("bin"));
-            }
-            dirs.extend(ws_dirs.iter().cloned());
-        }
-        Language::Go => {
-            if let Some(home) = env::var_os("HOME") {
-                dirs.push(PathBuf::from(home).join("go").join("bin"));
-            }
-            if let Some(gopath) = env::var_os("GOPATH") {
-                for p in env::split_paths(&gopath) {
-                    dirs.push(p.join("bin"));
-                }
+            if let Some(h) = home {
+                dirs.push(h.join(".local").join("bin"));
             }
         }
-        Language::Rust => {
-            if let Some(cargo_home) = env::var_os("CARGO_HOME") {
-                dirs.push(PathBuf::from(cargo_home).join("bin"));
-            } else if let Some(home) = env::var_os("HOME") {
-                dirs.push(PathBuf::from(home).join(".cargo").join("bin"));
-            }
-        }
-        Language::C | Language::Cpp => {
+        Language::Cpp => {
             #[cfg(target_os = "macos")]
             {
                 dirs.push(PathBuf::from("/opt/homebrew/opt/llvm/bin"));
                 dirs.push(PathBuf::from("/usr/local/opt/llvm/bin"));
             }
         }
-        Language::Java => {}
+        Language::Scala => push_scala_toolchain_dirs(home, dirs),
+        Language::Php => push_php_toolchain_dirs(home, dirs),
+        Language::CSharp => {
+            if let Some(h) = home {
+                dirs.push(h.join(".dotnet").join("tools"));
+            }
+        }
+        _ => {}
     }
-    (dirs, ws_dirs)
 }
 
-/// Resolve the L3 LSP backend binary for `(workspace_root, language)`.
-pub fn resolve_backend(
-    workspace_root: &Path,
-    language: Language,
-    config: &LensConfig,
-) -> Option<ResolvedBackend> {
-    resolve_backend_with_opts(workspace_root, workspace_root, language, config, false)
+fn push_go_toolchain_dirs(home: Option<&Path>, dirs: &mut Vec<PathBuf>) {
+    if let Some(h) = home {
+        dirs.push(h.join("go").join("bin"));
+    }
+    if let Some(gopath) = env::var_os("GOPATH") {
+        for p in env::split_paths(&gopath) {
+            dirs.push(p.join("bin"));
+        }
+    }
 }
 
-/// Same as `resolve_backend`, with explicit per-request `allow_workspace_bins` scoping
-/// (e.g. trusted repositories searching `node_modules/.bin` and `.venv/bin`).
-pub fn resolve_backend_with_opts(
-    workspace_root: &Path,
-    lang_root: &Path,
-    language: Language,
-    config: &LensConfig,
-    allow_workspace_bins: bool,
-) -> Option<ResolvedBackend> {
-    let group = language.worker_group();
-    let allow_ws = allow_workspace_bins || workspace_bins_allowed(config);
-    let (extra, ws_dirs) = fallback_toolchain_dirs(workspace_root, lang_root, group, allow_ws);
-
-    let mut resolved = if let Some(env_res) = resolve_env_backend(group, &extra) {
-        env_res
-    } else if let Some(ovr) = config.servers.get(group.as_str()) {
-        resolve_config_backend(group, ovr, &extra)
-    } else {
-        resolve_auto_backend(workspace_root, lang_root, group, &extra)
-    }?;
-    resolved.from_workspace_bin = ws_dirs.iter().any(|d| resolved.command.starts_with(d));
-    Some(resolved)
+fn push_rust_toolchain_dirs(home: Option<&Path>, dirs: &mut Vec<PathBuf>) {
+    if let Some(cargo_home) = env::var_os("CARGO_HOME") {
+        dirs.push(PathBuf::from(cargo_home).join("bin"));
+    } else if let Some(h) = home {
+        dirs.push(h.join(".cargo").join("bin"));
+    }
 }
+
+fn push_scala_toolchain_dirs(home: Option<&Path>, dirs: &mut Vec<PathBuf>) {
+    if let Some(h) = home {
+        dirs.push(h.join(".local").join("share").join("coursier").join("bin"));
+        #[cfg(target_os = "macos")]
+        dirs.push(
+            h.join("Library")
+                .join("Application Support")
+                .join("Coursier")
+                .join("bin"),
+        );
+    }
+    #[cfg(windows)]
+    if let Some(local_app) = env::var_os("LOCALAPPDATA") {
+        dirs.push(
+            PathBuf::from(local_app)
+                .join("Coursier")
+                .join("data")
+                .join("bin"),
+        );
+    }
+}
+
+fn push_php_toolchain_dirs(home: Option<&Path>, dirs: &mut Vec<PathBuf>) {
+    if let Some(h) = home {
+        dirs.push(
+            h.join(".config")
+                .join("composer")
+                .join("vendor")
+                .join("bin"),
+        );
+        dirs.push(h.join(".composer").join("vendor").join("bin"));
+    }
+    #[cfg(windows)]
+    if let Some(app_data) = env::var_os("APPDATA") {
+        dirs.push(
+            PathBuf::from(app_data)
+                .join("Composer")
+                .join("vendor")
+                .join("bin"),
+        );
+    }
+}
+
+const ENV_OVERRIDE_KEYS: &[(Language, &[&str])] = &[
+    (Language::Go, &["TEA_LENS_GO_LSP"]),
+    (Language::TypeScript, &["TEA_LENS_TS_LSP"]),
+    (Language::Rust, &["TEA_LENS_RUST_LSP"]),
+    (Language::Python, &["TEA_LENS_PYTHON_LSP"]),
+    (Language::Java, &["TEA_LENS_JAVA_LSP"]),
+    (Language::Kotlin, &["TEA_LENS_KOTLIN_LSP"]),
+    (Language::Scala, &["TEA_LENS_SCALA_LSP"]),
+    (Language::Swift, &["TEA_LENS_SWIFT_LSP"]),
+    (Language::Php, &["TEA_LENS_PHP_LSP"]),
+    (Language::Ruby, &["TEA_LENS_RUBY_LSP"]),
+    (
+        Language::CSharp,
+        &["TEA_LENS_CSHARP_LSP", "TEA_LENS_CS_LSP"],
+    ),
+    (Language::Cpp, &["TEA_LENS_CPP_LSP", "TEA_LENS_C_LSP"]),
+    (Language::Lua, &["TEA_LENS_LUA_LSP"]),
+];
 
 fn env_override_keys(group: Language) -> &'static [&'static str] {
-    match group {
-        Language::Go => &["TEA_LENS_GO_LSP"],
-        Language::TypeScript | Language::JavaScript => &["TEA_LENS_TS_LSP"],
-        Language::Rust => &["TEA_LENS_RUST_LSP"],
-        Language::Python => &["TEA_LENS_PYTHON_LSP"],
-        Language::Java => &["TEA_LENS_JAVA_LSP"],
-        Language::C | Language::Cpp => &["TEA_LENS_CPP_LSP", "TEA_LENS_C_LSP"],
-    }
+    let canonical = group.worker_group();
+    ENV_OVERRIDE_KEYS
+        .iter()
+        .find_map(|&(lang, keys)| (lang == canonical).then_some(keys))
+        .unwrap_or(&[])
 }
 
-fn resolve_env_backend(group: Language, extra: &[PathBuf]) -> Option<Option<ResolvedBackend>> {
+pub(crate) fn resolve_env_backend(
+    group: Language,
+    extra: &[PathBuf],
+) -> Option<Option<ResolvedBackend>> {
     let raw = env_override_keys(group)
         .iter()
         .find_map(|key| env::var(key).ok().filter(|v| !v.trim().is_empty()))?;
@@ -298,7 +351,7 @@ fn resolve_env_backend(group: Language, extra: &[PathBuf]) -> Option<Option<Reso
     }))
 }
 
-fn resolve_config_backend(
+pub(crate) fn resolve_config_backend(
     group: Language,
     ovr: &ServerOverride,
     extra: &[PathBuf],
@@ -319,7 +372,7 @@ fn resolve_config_backend(
     })
 }
 
-fn resolve_auto_backend(
+pub(crate) fn resolve_core_auto_backend(
     workspace_root: &Path,
     lang_root: &Path,
     group: Language,
@@ -336,10 +389,11 @@ fn resolve_auto_backend(
         Language::Python => resolve_python_auto_backend(extra),
         Language::Java => resolve_java_auto_backend(lang_root, extra),
         Language::C | Language::Cpp => resolve_cpp_auto_backend(workspace_root, lang_root, extra),
+        _ => None,
     }
 }
 
-fn simple_backend(
+pub(crate) fn simple_backend(
     name: &str,
     language: Language,
     command: PathBuf,
@@ -470,12 +524,12 @@ fn probe_python_shim(langserver_path: &Path, companion_cli: &str) -> bool {
     true
 }
 
-fn is_likely_shim(path: &Path) -> bool {
+pub(crate) fn is_likely_shim(path: &Path) -> bool {
     let s = path.to_string_lossy();
     s.contains("/shims/") || s.contains("\\shims\\") || s.contains(".asdf") || s.contains(".mise")
 }
 
-fn probe_executable_works(path: &Path, args: &[&str]) -> bool {
+pub(crate) fn probe_executable_works(path: &Path, args: &[&str]) -> bool {
     std::process::Command::new(path)
         .args(args)
         .stdin(std::process::Stdio::null())
@@ -483,44 +537,4 @@ fn probe_executable_works(path: &Path, args: &[&str]) -> bool {
         .stderr(std::process::Stdio::null())
         .status()
         .is_ok_and(|s| s.success())
-}
-
-pub fn detect_compiler_binary(
-    workspace_root: &Path,
-    language: Language,
-    config: &LensConfig,
-) -> Option<PathBuf> {
-    detect_compiler_binary_with_opts(workspace_root, language, config, false)
-}
-
-pub fn detect_compiler_binary_with_opts(
-    workspace_root: &Path,
-    language: Language,
-    config: &LensConfig,
-    allow_workspace_bins: bool,
-) -> Option<PathBuf> {
-    let allow_ws = allow_workspace_bins || workspace_bins_allowed(config);
-    let (extra, _) = fallback_toolchain_dirs(workspace_root, workspace_root, language, allow_ws);
-    match language.worker_group() {
-        Language::Go => find_executable_in_paths("go", &extra),
-        Language::TypeScript | Language::JavaScript => find_executable_in_paths("tsgo", &extra)
-            .or_else(|| find_executable_in_paths("tsc", &extra)),
-        Language::Rust => find_executable_in_paths("cargo", &extra),
-        Language::Python => find_executable_in_paths("basedpyright", &extra)
-            .or_else(|| find_executable_in_paths("pyright", &extra))
-            .or_else(|| find_executable_in_paths("mypy", &extra)),
-        Language::Java => {
-            if workspace_root.join("pom.xml").is_file() {
-                find_executable_in_paths("mvn", &extra)
-            } else {
-                find_executable_in_paths("gradle", &extra)
-                    .or_else(|| find_executable_in_paths("mvn", &extra))
-            }
-        }
-        Language::C | Language::Cpp => find_executable_in_paths("cmake", &extra)
-            .or_else(|| find_executable_in_paths("clang++", &extra))
-            .or_else(|| find_executable_in_paths("clang", &extra))
-            .or_else(|| find_executable_in_paths("g++", &extra))
-            .or_else(|| find_executable_in_paths("gcc", &extra)),
-    }
 }

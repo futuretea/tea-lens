@@ -156,7 +156,7 @@ pub fn resolve_symbol_target(
     let lang = detect_file_language(&abs_path).ok_or_else(|| {
         AppError::usage(
             format!(
-                "Unsupported language for file `{rel_path}` (supported: Go, TypeScript/JS, Rust, Python, Java, C/C++)."
+                "Unsupported language for file `{rel_path}` (supported: Go, TypeScript/JS, Rust, Python, Java, Kotlin, Scala, Swift, PHP, Ruby, C#, C/C++, Lua)."
             ),
             None,
         )

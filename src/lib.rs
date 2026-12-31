@@ -3,6 +3,7 @@ pub mod commands;
 pub mod completeness;
 pub mod daemon;
 pub mod error;
+pub mod language;
 pub mod lsp;
 pub mod protocol;
 pub mod syntax;
